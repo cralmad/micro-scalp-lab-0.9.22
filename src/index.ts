@@ -2379,6 +2379,7 @@ async function runAutoTick(
           minBurstVolAccel: appConfig.oppMinBurstVolAccel,
           minBurstBuyPressure: appConfig.oppMinBurstBuyPressure,
           weakBurstMinScore: appConfig.oppWeakBurstMinScore,
+          requireVolAccelBurst: appConfig.oppRequireVolAccelBurst,
         });
         const nowMs = Date.now();
         if (nowMs - oppLastSnapshotEventAtMs >= 30_000 || verdict.pass) {

@@ -43,6 +43,8 @@ export interface OpportunityConfig {
   minBurstBuyPressure: number;
   /** Score mínimo quando burst é só buy pressure (sem aceleração de volume). */
   weakBurstMinScore: number;
+  /** true: burst exige aceleração de volume; buy pressure não resgata. */
+  requireVolAccelBurst: boolean;
 }
 
 export interface OpportunityVerdict {
@@ -179,9 +181,12 @@ export function evaluateOpportunity(
   // Burst mínimo (calibração paper SAKURA 2026-12-18): volume/tendência/dip
   // sem fluxo chegando = entrada borderline. Exige aceleração de volume 1m
   // OU pressão compradora m5; sem nenhum dos dois sinais = fail-closed.
-  const burstOk =
-    (volAccel1m != null && volAccel1m >= cfg.minBurstVolAccel) ||
-    (buyPressureM5 != null && buyPressureM5 >= cfg.minBurstBuyPressure);
+  // Hipótese snapshots 2026-12-18: buyPressure≥55% foi anti-preditiva
+  // (+2min mediana −3,7%); volAccel≥0,8x, o único discriminador (+4,6%).
+  const burstOk = cfg.requireVolAccelBurst
+    ? volAccel1m != null && volAccel1m >= cfg.minBurstVolAccel
+    : (volAccel1m != null && volAccel1m >= cfg.minBurstVolAccel) ||
+      (buyPressureM5 != null && buyPressureM5 >= cfg.minBurstBuyPressure);
   // Calibração 2 (paper LUIGI): buy pressure sozinha pode ser wash/robô;
   // sem aceleração de volume, exige score reforçado. O win do dia tinha
   // volAccel 2,35x; os stops rápidos, 0,15x/0,02x.
@@ -192,9 +197,11 @@ export function evaluateOpportunity(
     );
   if (!burstOk)
     fails.push(
-      `burst fraco: volAccel=${volAccel1m?.toFixed(2) ?? "—"}x < ${cfg.minBurstVolAccel}x e buyPress=${
-        buyPressureM5 != null ? (buyPressureM5 * 100).toFixed(0) + "%" : "—"
-      } < ${(cfg.minBurstBuyPressure * 100).toFixed(0)}%`
+      cfg.requireVolAccelBurst
+        ? `burst fraco: volAccel=${volAccel1m?.toFixed(2) ?? "—"}x < ${cfg.minBurstVolAccel}x (buyPress não resgata)`
+        : `burst fraco: volAccel=${volAccel1m?.toFixed(2) ?? "—"}x < ${cfg.minBurstVolAccel}x e buyPress=${
+            buyPressureM5 != null ? (buyPressureM5 * 100).toFixed(0) + "%" : "—"
+          } < ${(cfg.minBurstBuyPressure * 100).toFixed(0)}%`
     );
 
   const pass = fails.length === 0;

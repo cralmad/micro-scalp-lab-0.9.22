@@ -403,6 +403,8 @@ export const appConfig = {
     100,
     Math.max(0, num("OPP_WEAK_BURST_MIN_SCORE", 65))
   ),
+  /** Burst só por aceleração de volume (buy pressure anti-preditiva). */
+  oppRequireVolAccelBurst: bool("OPP_REQUIRE_VOL_ACCEL_BURST", true),
   /** Lote padrão / lote forte (score alto). Teto duro continua AUTO_MAX_SOL. */
   oppBuySol: Math.max(0.001, num("OPP_BUY_SOL", 0.05)),
   oppBuySolStrong: Math.max(0.001, num("OPP_BUY_SOL_STRONG", 0.1)),
