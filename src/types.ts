@@ -24,6 +24,10 @@ export interface MarketTick {
   ts: number;
   priceUsd: number;
   liquidityUsd: number;
+  /** false = fonte não trouxe liquidez confiável (ex.: quote Jupiter). Compras bloqueadas. */
+  liquidityKnown?: boolean;
+  /** true = tick reusado/stale; ts é o original, nunca re-carimbado como fresco. */
+  stale?: boolean;
   quoteReserveSol: number | null;
   volumeH1Usd: number | null;
   pairAddress: string | null;
@@ -35,6 +39,11 @@ export interface JupiterQuoteSnapshot {
   side: Side;
   inAmount: string;
   outAmount: string;
+  /** Mínimo garantido (otherAmountThreshold) — usar nos gates de lucro. */
+  otherAmountThreshold: string;
+  inputMint?: string;
+  outputMint?: string;
+  /** Impacto em PERCENTUAL (2 = 2%), convertido da fração Jupiter (0.02). */
   priceImpactPct: number;
   routeLabel: string;
   ok: boolean;
@@ -64,6 +73,10 @@ export interface PaperFill {
    * Live buy: lamports do quoteIn / 1e9; paper: notional(+fee)/SOL_PRICE_USD.
    */
   costSol?: number;
+  /** costSol já inclui fee de rede/priority/tip e rent pago na tx (delta real). */
+  costSolIncludesFeesAndRent?: boolean;
+  /** Fee de rede real/conhecida em lamports (live), quando mensurável. */
+  networkFeeLamports?: number;
   /** Signature Solana se live enviado. */
   signature?: string;
   /** Modo efetivo do fill. */

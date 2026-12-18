@@ -5,7 +5,7 @@
  * 0.9.16: hard-fail se pool.base/quote ≠ MINT (manual + pós auto).
  */
 
-import { withRetry } from "./http-retry.js";
+import { fetchWithTimeout, withRetry } from "./http-retry.js";
 
 export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 
@@ -119,7 +119,7 @@ async function fetchDexSolCandidates(mint: string): Promise<RankedCandidate[]> {
   return withRetry(
     async () => {
       const url = `https://api.dexscreener.com/latest/dex/tokens/${mint}`;
-      const res = await fetch(url, { headers: { accept: "application/json" } });
+      const res = await fetchWithTimeout(url, { headers: { accept: "application/json" } });
       if (!res.ok) throw new Error(`DexScreener HTTP ${res.status}`);
       const body = (await res.json()) as {
         pairs?: DexPair[] | null;
@@ -186,7 +186,7 @@ async function fetchGeckoSolCandidates(mint: string): Promise<RankedCandidate[]>
     async () => {
       const url =
         `https://api.geckoterminal.com/api/v2/networks/solana/tokens/${mint}/pools?page=1`;
-      const res = await fetch(url, { headers: { accept: "application/json" } });
+      const res = await fetchWithTimeout(url, { headers: { accept: "application/json" } });
       if (!res.ok) throw new Error(`GeckoTerminal HTTP ${res.status}`);
       const body = (await res.json()) as { data?: GtPoolRow[] };
       const rows = body.data ?? [];
@@ -240,7 +240,7 @@ export async function assertPoolMatchesMint(
   const pair = await withRetry(
     async () => {
       const url = `https://api.dexscreener.com/latest/dex/pairs/solana/${pool}`;
-      const res = await fetch(url, { headers: { accept: "application/json" } });
+      const res = await fetchWithTimeout(url, { headers: { accept: "application/json" } });
       if (!res.ok) throw new Error(`DexScreener HTTP ${res.status}`);
       const body = (await res.json()) as {
         pairs?: DexPair[] | null;

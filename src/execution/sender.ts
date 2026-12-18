@@ -17,9 +17,14 @@ import { appConfig } from "../config.js";
 import { withRetry } from "../market/http-retry.js";
 import { annotateJupiterError } from "./jupiter-errors.js";
 import { loadKeypairFromEnv, publicKeyBase58 } from "../wallet.js";
+import { parseTxDeltas, type TxDeltas } from "./tx-deltas.js";
+
+export type { TxDeltas };
 
 export interface SendResult {
   ok: boolean;
+  /** Deltas reais pós-confirmação (fee/ΔSOL/Δmint), quando mensuráveis. */
+  deltas?: TxDeltas;
   error?: string;
   signature?: string;
   publicKey?: string;
@@ -229,6 +234,67 @@ export async function confirmSignatureStatus(
   };
 }
 
+/** Fee payer da tx (1ª conta estática) — deve ser a nossa wallet. */
+export function txFeePayer(tx: VersionedTransaction): string | null {
+  const key = tx.message.staticAccountKeys[0];
+  return key ? key.toBase58() : null;
+}
+
+/** Validação pura: fee payer esperado (anti tx drenando outra conta/assinatura cega). */
+export function assertFeePayer(
+  tx: VersionedTransaction,
+  expectedBase58: string
+): { ok: true } | { ok: false; error: string } {
+  const payer = txFeePayer(tx);
+  if (!payer) return { ok: false, error: "tx sem fee payer identificável" };
+  if (payer !== expectedBase58) {
+    return {
+      ok: false,
+      error: `fee payer da tx (${payer}) ≠ wallet (${expectedBase58}) — recusando assinar`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Deltas reais da tx confirmada via getTransaction (best effort). */
+export async function fetchTxDeltas(
+  conn: Connection,
+  signature: string,
+  ownerBase58: string,
+  mint: string
+): Promise<TxDeltas | null> {
+  try {
+    const tx = await conn.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    if (!tx) return null;
+    return parseTxDeltas(
+      tx as unknown as Parameters<typeof parseTxDeltas>[0],
+      ownerBase58,
+      mint
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function withDeltas(
+  result: SendResult,
+  conn: Connection
+): Promise<SendResult> {
+  if (result.ok && result.confirmed && result.signature && result.publicKey) {
+    const deltas = await fetchTxDeltas(
+      conn,
+      result.signature,
+      result.publicKey,
+      appConfig.mint
+    );
+    if (deltas) return { ...result, deltas };
+  }
+  return result;
+}
+
 /** Deserializa + assina + sendRawTransaction + confirma (status/tx). */
 export async function sendWithTip(opts: {
   swapTransactionBase64: string;
@@ -236,6 +302,8 @@ export async function sendWithTip(opts: {
   lastValidBlockHeight?: number;
   /** Se true, só valida deserialização — não assina/envia. */
   dryRun?: boolean;
+  /** Fee payer esperado (wallet do taker) — conferido antes de assinar. */
+  expectedFeePayer?: string;
 }): Promise<SendResult> {
   let tx: VersionedTransaction;
   try {
@@ -246,6 +314,11 @@ export async function sendWithTip(opts: {
       ok: false,
       error: `falha ao deserializar tx: ${String(err)}`,
     };
+  }
+
+  if (opts.expectedFeePayer) {
+    const payerCheck = assertFeePayer(tx, opts.expectedFeePayer);
+    if (!payerCheck.ok) return { ok: false, error: payerCheck.error };
   }
 
   if (opts.dryRun) {
@@ -266,6 +339,11 @@ export async function sendWithTip(opts: {
   }
   const pub = publicKeyBase58(kp);
 
+  const payerCheck = assertFeePayer(tx, pub);
+  if (!payerCheck.ok) {
+    return { ok: false, error: payerCheck.error, publicKey: pub };
+  }
+
   try {
     tx.sign([kp]);
   } catch (err) {
@@ -277,6 +355,35 @@ export async function sendWithTip(opts: {
   }
 
   const conn = heliusConnection();
+
+  // Simulação pré-send: tx que falharia (ou drenaria) não sai daqui.
+  // Emergência consciente: SKIP_TX_SIMULATION=true (documentado).
+  if (appConfig.skipTxSimulation) {
+    console.warn(
+      "[live] AVISO: SKIP_TX_SIMULATION=true — enviando sem simular"
+    );
+  } else {
+    try {
+      const sim = await conn.simulateTransaction(tx, {
+        sigVerify: true,
+        commitment: "confirmed",
+      });
+      if (sim.value.err) {
+        return {
+          ok: false,
+          error: `simulação pré-send falhou: ${annotateJupiterError(sim.value.err)}`,
+          publicKey: pub,
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: `simulação pré-send erro RPC: ${String(err)}`,
+        publicKey: pub,
+      };
+    }
+  }
+
   const sendOpts: SendOptions = {
     skipPreflight: false,
     maxRetries: 3,
@@ -317,12 +424,10 @@ export async function sendWithTip(opts: {
           confirmed: false,
         };
       }
-      return {
-        ok: true,
-        signature: sig,
-        publicKey: pub,
-        confirmed: true,
-      };
+      return withDeltas(
+          { ok: true, signature: sig, publicKey: pub, confirmed: true },
+          conn
+        );
     }
   } catch (err) {
     if (!isExpiredConfirmError(err)) {
@@ -332,12 +437,10 @@ export async function sendWithTip(opts: {
         timeoutMs: Math.min(15_000, appConfig.liveConfirmTimeoutMs),
       });
       if (outcome.status === "confirmed") {
-        return {
-          ok: true,
-          signature: sig,
-          publicKey: pub,
-          confirmed: true,
-        };
+        return withDeltas(
+            { ok: true, signature: sig, publicKey: pub, confirmed: true },
+            conn
+          );
       }
       if (outcome.status === "failed") {
         return {
@@ -366,12 +469,10 @@ export async function sendWithTip(opts: {
   });
 
   if (outcome.status === "confirmed") {
-    return {
-      ok: true,
-      signature: sig,
-      publicKey: pub,
-      confirmed: true,
-    };
+    return withDeltas(
+        { ok: true, signature: sig, publicKey: pub, confirmed: true },
+        conn
+      );
   }
   if (outcome.status === "failed") {
     return {

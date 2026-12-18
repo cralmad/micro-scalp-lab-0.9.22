@@ -1,6 +1,6 @@
 import { appConfig } from "../config.js";
 import type { MarketTick } from "../types.js";
-import { withRetry } from "./http-retry.js";
+import { fetchWithTimeout, withRetry } from "./http-retry.js";
 
 const BASE = "https://api.dexscreener.com/latest/dex";
 
@@ -56,6 +56,7 @@ function tickFromPair(pair: DexPair): MarketTick {
     ts: Date.now(),
     priceUsd,
     liquidityUsd,
+    liquidityKnown: liquidityUsd > 0,
     quoteReserveSol,
     volumeH1Usd: typeof pair.volume?.h1 === "number" ? pair.volume.h1 : null,
     pairAddress: pair.pairAddress ?? null,
@@ -64,7 +65,7 @@ function tickFromPair(pair: DexPair): MarketTick {
 }
 
 async function fetchJson(url: string): Promise<DexResponse> {
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     headers: { accept: "application/json" },
   });
   if (!res.ok) {

@@ -59,7 +59,8 @@ export function evaluateKillSwitch(input: KillCheckInput): KillVerdict {
     };
   }
 
-  if (tick.liquidityUsd > 0 && tick.liquidityUsd < appConfig.minLiqUsd) {
+  const liqKnown = tick.liquidityKnown !== false && !tick.stale;
+  if (liqKnown && tick.liquidityUsd > 0 && tick.liquidityUsd < appConfig.minLiqUsd) {
     return {
       kill: true,
       reason: "min_liq",
@@ -68,6 +69,7 @@ export function evaluateKillSwitch(input: KillCheckInput): KillVerdict {
   }
 
   if (
+    liqKnown &&
     tick.quoteReserveSol !== null &&
     tick.quoteReserveSol < appConfig.minQuoteSol
   ) {
@@ -83,7 +85,7 @@ export function evaluateKillSwitch(input: KillCheckInput): KillVerdict {
   const oldest = [...input.liqHistory]
     .filter((s) => tick.ts - s.ts <= windowMs && s.liquidityUsd > 0)
     .sort((a, b) => a.ts - b.ts)[0];
-  if (oldest && oldest.liquidityUsd > 0 && tick.liquidityUsd > 0) {
+  if (liqKnown && oldest && oldest.liquidityUsd > 0 && tick.liquidityUsd > 0) {
     const dropPct =
       ((oldest.liquidityUsd - tick.liquidityUsd) / oldest.liquidityUsd) * 100;
     if (dropPct >= appConfig.liqDropPct) {

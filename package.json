@@ -2,7 +2,7 @@
   "name": "micro-scalp-lab",
   "version": "0.9.22",
   "private": true,
-  "description": "Lab local Solana: grade DCA + modo Auto. 0.9.22: KILL_MIN_QUOTE_SOL na UI + tooltips PT-BR. 0.9.21: Sessão/Trades colapsáveis. Paper default / live micro Jupiter. UI Express+SQLite (sql.js).",
+  "description": "Lab local Solana: grade DCA + modo Auto. 0.9.22: KILL_MIN_QUOTE_SOL na UI + tooltips PT-BR. 0.9.21: Sess\u00e3o/Trades colaps\u00e1veis. Paper default / live micro Jupiter. UI Express+SQLite (sql.js).",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts",
@@ -26,7 +26,8 @@
     "smoke:paper": "MODE=paper SESSION_MAX_MS=20000 POLL_INTERVAL_MS=4000 HEARTBEAT_MS=8000 USE_JUPITER_GATE=false MIN_LIQ_USD=1 MIN_QUOTE_SOL=0 LIQ_DROP_PCT=99 tsx src/index.ts",
     "smoke:live-dry": "LIVE_DRY_RUN=true MODE=live SESSION_MAX_MS=15000 POLL_INTERVAL_MS=5000 tsx src/index.ts",
     "smoke:ui": "tsx scripts/ui-smoke.mjs",
-    "smoke:ui-live-dry": "tsx scripts/ui-live-dry-smoke.mjs"
+    "smoke:ui-live-dry": "tsx scripts/ui-live-dry-smoke.mjs",
+    "smoke:p0": "tsx scripts/p0-security-smoke.mjs"
   },
   "engines": {
     "node": ">=20"

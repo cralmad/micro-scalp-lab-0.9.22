@@ -16,7 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import { Connection, PublicKey } from "@solana/web3.js";
-import { appConfig } from "../config.js";
+import { appConfig, effectiveTokenDecimals } from "../config.js";
 import type { Inventory, PaperFill } from "../types.js";
 import { claimedTokensRaw, nextBuyLevel, pushSlice } from "./inventory.js";
 import { tokensToRaw } from "./breakeven.js";
@@ -29,8 +29,7 @@ export const SEED_MIN_PRO_RATA_COVERAGE = 0.1;
 export const SEED_MID_PAD_DEFAULT = 1.25;
 
 function tokenDecimals(): number {
-  const n = Number(process.env.TOKEN_DECIMALS ?? 6);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 6;
+  return effectiveTokenDecimals();
 }
 
 function rawToTokens(raw: bigint): number {

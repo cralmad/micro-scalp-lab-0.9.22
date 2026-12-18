@@ -188,11 +188,42 @@ function updateStrategyUi() {
   updateStartLabel();
 }
 
+// UI_TOKEN opcional: ?token=... na 1ª visita → localStorage; enviado como Bearer.
+(function captureUiToken() {
+  try {
+    const params = new URLSearchParams(location.search);
+    const fromUrl = params.get("token");
+    if (fromUrl) {
+      localStorage.setItem("uiToken", fromUrl);
+      params.delete("token");
+      const qs = params.toString();
+      history.replaceState(null, "", location.pathname + (qs ? `?${qs}` : ""));
+    }
+  } catch {
+    /* localStorage indisponível */
+  }
+})();
+
+function uiToken() {
+  try {
+    return localStorage.getItem("uiToken") || "";
+  } catch {
+    return "";
+  }
+}
+
 async function api(path, opts) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    ...opts,
-  });
+  const method = String(opts?.method || "GET").toUpperCase();
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    ...(opts?.headers || {}),
+  };
+  // CSRF: header customizado obrigatório em mutáveis (form cross-site não seta).
+  if (method !== "GET" && method !== "HEAD") headers["X-CSRF-Token"] = "1";
+  const token = uiToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(path, { ...opts, headers });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(json.error || res.statusText || "erro");
@@ -279,7 +310,26 @@ $("btnAuto").addEventListener("click", () => {
   );
 });
 
+let sessionBusy = false;
+function setSessionBusy(busy) {
+  sessionBusy = busy;
+  for (const id of ["btnStart", "btnStop", "btnLiveConfirm"]) {
+    const el = $(id);
+    if (el) el.disabled = busy;
+  }
+}
+
 async function startWithMode(mode) {
+  if (sessionBusy) return;
+  setSessionBusy(true);
+  try {
+    await startWithModeInner(mode);
+  } finally {
+    setSessionBusy(false);
+  }
+}
+
+async function startWithModeInner(mode) {
   const config = formToConfig();
   config.MODE = mode;
   const bad = validateAutoConfig(config);
@@ -372,12 +422,16 @@ $("liveConfirmForm").addEventListener("submit", async (e) => {
 });
 
 $("btnStop").addEventListener("click", async () => {
+  if (sessionBusy) return;
+  setSessionBusy(true);
   try {
     await api("/api/session/stop", { method: "POST", body: "{}" });
-    setMsg("Stop enviado (SIGINT · sem flatten lossy).", "ok");
+    setMsg("Stop confirmado (SIGINT · sem flatten lossy).", "ok");
     await refresh();
   } catch (err) {
     setMsg(String(err.message || err), "err");
+  } finally {
+    setSessionBusy(false);
   }
 });
 

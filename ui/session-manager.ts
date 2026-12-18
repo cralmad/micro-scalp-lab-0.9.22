@@ -5,6 +5,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -34,7 +35,16 @@ import { validateMintKnob } from "./knobs.js";
 
 export type SessionMode = "paper" | "live";
 
+/**
+ * Máquina de estados da sessão — um único filho por vez, garantido por
+ * lock SÍNCRONO antes de qualquer await (dois POSTs concorrentes não
+ * spawnam dois bots). stopping/unknown bloqueia novo start até o exit
+ * ser confirmado.
+ */
+export type SessionState = "idle" | "starting" | "running" | "stopping";
+
 export type RuntimeState = {
+  state: SessionState;
   sessionId: string | null;
   mode: SessionMode | null;
   child: ChildProcess | null;
@@ -43,23 +53,50 @@ export type RuntimeState = {
   startedAt: string | null;
   /** Última sessão encerrada (p/ copiar log). */
   lastSessionId: string | null;
+  /** Processo órfão de sessão anterior ainda vivo (bloqueia start). */
+  orphan: { sessionId: string; pid: number } | null;
 };
 
 const runtime: RuntimeState = {
+  state: "idle",
   sessionId: null,
   mode: null,
   child: null,
   logs: [],
   startedAt: null,
   lastSessionId: null,
+  orphan: null,
 };
+
+/**
+ * Hooks só p/ smoke offline determinístico (mock de pool/spawn).
+ * Produção nunca seta isto.
+ */
+export const __sessionTestHooks: {
+  validatePool: ((mint: string, pool: string) => Promise<string>) | null;
+  spawnChild:
+    | ((args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcess)
+    | null;
+} = { validatePool: null, spawnChild: null };
+
+/** PID vivo? (EPERM = existe mas sem permissão de sinalizar.) */
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as { code?: string }).code === "EPERM";
+  }
+}
 
 const MAX_LOGS = 2000;
 
 function stampSessionId(): string {
   const d = new Date();
   const p = (n: number, w = 2) => String(n).padStart(w, "0");
-  return `session-${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+  // Sufixo aleatório: restart no mesmo segundo não colide PK/log.
+  return `session-${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}-${randomUUID().slice(0, 6)}`;
 }
 
 function scrubLogLine(line: string): string {
@@ -134,6 +171,8 @@ export function validateLiveEnv(): { ok: true } | { ok: false; error: string } {
 
 export function getRuntimeSnapshot(): {
   running: boolean;
+  state: SessionState;
+  orphan: { sessionId: string; pid: number } | null;
   mode: SessionMode | null;
   strategy: string | null;
   sessionId: string | null;
@@ -155,7 +194,9 @@ export function getRuntimeSnapshot(): {
       ? (cfg.STRATEGY || "grid").toLowerCase()
       : null;
   return {
-    running: runtime.child !== null && runtime.child.exitCode === null,
+    running: runtime.state === "running" || runtime.state === "starting",
+    state: runtime.state,
+    orphan: runtime.orphan,
     mode: runtime.mode,
     strategy,
     sessionId: runtime.sessionId,
@@ -308,31 +349,72 @@ export async function startSession(mode: SessionMode): Promise<{
     return { ok: false, error: "MODE inválido (use paper|live)." };
   }
 
-  if (runtime.child && runtime.child.exitCode === null) {
+  // LOCK SÍNCRONO: antes de qualquer await. Segundo start concorrente
+  // (duplo clique / dois POSTs) cai aqui e nunca spawna outro filho.
+  if (runtime.state !== "idle") {
     return {
       ok: false,
-      error: `Já existe sessão ${runtime.mode ?? "paper"} em execução.`,
+      error:
+        `Já existe sessão ${runtime.mode ?? "paper"} em estado ${runtime.state}. ` +
+        `Aguarde o stop confirmado antes de iniciar outra.`,
     };
   }
+  runtime.state = "starting";
+  runtime.mode = mode;
+  try {
+    return await startSessionLocked(mode);
+  } catch (err) {
+    runtime.state = "idle";
+    runtime.mode = null;
+    runtime.child = null;
+    return { ok: false, error: String(err) };
+  }
+}
+
+async function startSessionLocked(mode: SessionMode): Promise<{
+  ok: boolean;
+  sessionId?: string;
+  error?: string;
+  poolAddress?: string;
+  poolResolvedAuto?: boolean;
+}> {
+  const fail = (error: string) => {
+    runtime.state = "idle";
+    runtime.mode = null;
+    runtime.child = null;
+    return { ok: false, error };
+  };
 
   if (mode === "live") {
     const liveCheck = validateLiveEnv();
-    if (!liveCheck.ok) return liveCheck;
+    if (!liveCheck.ok) return fail(liveCheck.error);
   }
 
+  // Órfão: sessão anterior marcada running com PID ainda vivo (UI reiniciou
+  // e o filho seguiu tradando). NÃO spawnar por cima — bloquear e avisar.
   const existing = getRunningSession();
   if (existing) {
+    const pid = typeof existing.pid === "number" ? existing.pid : null;
+    if (pid !== null && pid !== process.pid && isPidAlive(pid)) {
+      runtime.orphan = { sessionId: String(existing.id), pid };
+      return fail(
+        `Processo órfão detectado: sessão ${String(existing.id)} (pid ${pid}) ainda viva ` +
+          `de uma UI anterior. Novo start BLOQUEADO (inclusive live) até encerrar esse processo ` +
+          `manualmente e confirmar que ele morreu.`
+      );
+    }
+    runtime.orphan = null;
     updateSession(String(existing.id), {
       status: "error",
       ended_at: new Date().toISOString(),
-      notes: "marcada stale no start (processo UI reiniciou)",
+      notes: "marcada stale no start (PID morto/ausente)",
     });
   }
 
   const cfg = getAllConfig();
   const mintErrs = validateMintKnob(cfg);
   if (mintErrs.length > 0) {
-    return { ok: false, error: mintErrs.join("; ") };
+    return fail(mintErrs.join("; "));
   }
 
   const mint = (cfg.MINT || "").trim();
@@ -350,31 +432,29 @@ export async function startSession(mode: SessionMode): Promise<{
       upsertConfig({ POOL_ADDRESS: pool });
       cfg.POOL_ADDRESS = pool;
     } catch (err) {
-      return {
-        ok: false,
-        error: `Pool SOL não encontrado — sessão NÃO iniciada. ${String(err)}`,
-      };
+      return fail(
+        `Pool SOL não encontrado — sessão NÃO iniciada. ${String(err)}`
+      );
     }
   } else {
     try {
-      const check = await assertPoolMatchesMint(pool, mint);
-      poolResolveDetail = formatPoolMintCheck(check);
+      poolResolveDetail = __sessionTestHooks.validatePool
+        ? await __sessionTestHooks.validatePool(mint, pool)
+        : formatPoolMintCheck(await assertPoolMatchesMint(pool, mint));
     } catch (err) {
-      return {
-        ok: false,
-        error: `POOL↔MINT inconsistente — sessão NÃO iniciada. ${String(err)}`,
-      };
+      return fail(
+        `POOL↔MINT inconsistente — sessão NÃO iniciada. ${String(err)}`
+      );
     }
   }
 
   const sessionId = stampSessionId();
   const cwd = botRoot();
   const indexPath = join(cwd, "src", "index.ts");
-  if (!existsSync(indexPath)) {
-    return {
-      ok: false,
-      error: `Motor não encontrado: ${indexPath}. Rode npm run ui a partir de bot-esqueleto/.`,
-    };
+  if (!existsSync(indexPath) && !__sessionTestHooks.spawnChild) {
+    return fail(
+      `Motor não encontrado: ${indexPath}. Rode npm run ui a partir da raiz do projeto.`
+    );
   }
 
   const sqlitePath = getDbPath();
@@ -443,25 +523,39 @@ export async function startSession(mode: SessionMode): Promise<{
     );
   }
 
-  const child = spawn(process.execPath, spawnArgs, {
-    cwd,
-    env: childEnv,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const child = __sessionTestHooks.spawnChild
+    ? __sessionTestHooks.spawnChild(spawnArgs, { cwd, env: childEnv })
+    : spawn(process.execPath, spawnArgs, {
+        cwd,
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
 
   runtime.child = child;
+  runtime.state = "running";
 
-  insertSession({
-    id: sessionId,
+  try {
+    insertSession({
+      id: sessionId,
     mode,
     status: "running",
     mint,
     pool_address: pool,
     started_at: runtime.startedAt,
     pid: child.pid ?? null,
-    ledger_jsonl: join("data", `${sessionId}.jsonl`),
-    ledger_csv: join("data", `${sessionId}-trades.csv`),
-  });
+      ledger_jsonl: join("data", `${sessionId}.jsonl`),
+      ledger_csv: join("data", `${sessionId}-trades.csv`),
+    });
+  } catch (err) {
+    // Sem registro, sem filho órfão tradando fora do controle da UI.
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      /* ignore */
+    }
+    runtime.child = null;
+    return fail(`falha ao registrar sessão (filho encerrado): ${String(err)}`);
+  }
 
   const onData = (buf: Buffer) => {
     const text = buf.toString("utf8");
@@ -489,6 +583,7 @@ export async function startSession(mode: SessionMode): Promise<{
       });
       runtime.child = null;
       runtime.mode = null;
+      runtime.state = "idle";
       runtime.lastSessionId = sessionId;
       // Mantém sessionId + logs até o próximo Start (p/ copiar última sessão).
     }
@@ -503,6 +598,7 @@ export async function startSession(mode: SessionMode): Promise<{
     });
     runtime.child = null;
     runtime.mode = null;
+    runtime.state = "idle";
     runtime.lastSessionId = sessionId;
   });
 
@@ -518,15 +614,43 @@ export async function startPaperSession(): Promise<{
   return startSession("paper");
 }
 
-export async function stopSession(): Promise<{
+export async function stopSession(opts?: {
+  sigintTimeoutMs?: number;
+  sigtermTimeoutMs?: number;
+}): Promise<{
   ok: boolean;
   error?: string;
 }> {
   const child = runtime.child;
   const sessionId = runtime.sessionId;
+  if (runtime.state === "starting") {
+    return {
+      ok: false,
+      error: "Sessão ainda iniciando (starting) — aguarde o start concluir p/ parar.",
+    };
+  }
+  if (runtime.state === "stopping" && child && child.exitCode === null) {
+    // Já parando e exit não confirmado: NÃO liberar p/ novo start.
+    return {
+      ok: false,
+      error:
+        "Stop anterior ainda não confirmou o exit do processo (estado stopping/unknown). " +
+        "Novo start bloqueado até o processo morrer.",
+    };
+  }
   if (!child || child.exitCode !== null) {
     const dbRunning = getRunningSession();
     if (dbRunning) {
+      const pid = typeof dbRunning.pid === "number" ? dbRunning.pid : null;
+      if (pid !== null && pid !== process.pid && isPidAlive(pid)) {
+        runtime.orphan = { sessionId: String(dbRunning.id), pid };
+        return {
+          ok: false,
+          error:
+            `Processo órfão pid ${pid} (sessão ${String(dbRunning.id)}) ainda vivo — ` +
+            `stop pela UI não alcança esse processo. Encerre-o manualmente.`,
+        };
+      }
       updateSession(String(dbRunning.id), {
         status: "stopped",
         ended_at: new Date().toISOString(),
@@ -535,9 +659,12 @@ export async function stopSession(): Promise<{
     }
     runtime.child = null;
     runtime.mode = null;
+    runtime.state = "idle";
+    runtime.orphan = null;
     return { ok: true };
   }
 
+  runtime.state = "stopping";
   pushLog("[ui] enviando SIGINT (sem flatten lossy — igual Ctrl+C)");
   try {
     child.kill("SIGINT");
@@ -545,7 +672,7 @@ export async function stopSession(): Promise<{
     return { ok: false, error: String(err) };
   }
 
-  const exited = await waitForExit(child, 12_000);
+  let exited = await waitForExit(child, opts?.sigintTimeoutMs ?? 12_000);
   if (!exited) {
     pushLog("[ui] timeout SIGINT — enviando SIGTERM");
     try {
@@ -553,7 +680,21 @@ export async function stopSession(): Promise<{
     } catch {
       /* ignore */
     }
-    await waitForExit(child, 5_000);
+    exited = await waitForExit(child, opts?.sigtermTimeoutMs ?? 5_000);
+  }
+
+  // exitCode é null quando morre por sinal — quem confirma é o evento exit.
+  if (!exited) {
+    // NÃO declarar sucesso nem liberar: processo pode seguir tradando.
+    pushLog(
+      "[ui] stop NÃO confirmado — processo ainda vivo; estado stopping/unknown, novo start bloqueado"
+    );
+    return {
+      ok: false,
+      error:
+        "Stop não confirmado: processo ainda vivo após SIGINT+SIGTERM. " +
+        "Estado stopping/unknown — novo start bloqueado até o exit.",
+    };
   }
 
   if (sessionId) {
@@ -566,6 +707,7 @@ export async function stopSession(): Promise<{
   }
   runtime.child = null;
   runtime.mode = null;
+  runtime.state = "idle";
   return { ok: true };
 }
 

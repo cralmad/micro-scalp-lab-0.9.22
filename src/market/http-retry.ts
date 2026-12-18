@@ -1,5 +1,27 @@
 /** Retry leve p/ feeds públicos (Dex/Gecko) — sem deps. */
 
+/** Timeout padrão de qualquer fetch externo (HTTP_TIMEOUT_MS, default 8s). */
+export function httpTimeoutMs(): number {
+  const n = Number(process.env.HTTP_TIMEOUT_MS ?? 8_000);
+  return Number.isFinite(n) && n >= 100 ? Math.floor(n) : 8_000;
+}
+
+/**
+ * fetch com deadline duro (AbortSignal.timeout).
+ * Sem isso um endpoint pendurado trava o tick e o kill-switch nunca roda.
+ */
+export async function fetchWithTimeout(
+  input: string | URL,
+  init: RequestInit = {},
+  timeoutMs = httpTimeoutMs()
+): Promise<Response> {
+  const signals: AbortSignal[] = [AbortSignal.timeout(timeoutMs)];
+  if (init.signal) signals.push(init.signal);
+  const signal =
+    signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+  return fetch(input, { ...init, signal });
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -63,6 +85,7 @@ export function isRetryableHttpError(err: unknown): boolean {
     msg.includes("etimedout") ||
     msg.includes("socket") ||
     msg.includes("aborted") ||
+    msg.includes("timeout") ||
     msg.includes("undici") ||
     msg.includes("dns")
   ) {

@@ -15,7 +15,7 @@ const BASE = `http://${HOST}:${PORT}`;
 const SQLITE = resolve(ROOT, "data", "lab-smoke.sqlite");
 
 function cleanDb() {
-  for (const p of [SQLITE, `${SQLITE}-wal`, `${SQLITE}-shm`]) {
+  for (const p of [SQLITE, `${SQLITE}-wal`, `${SQLITE}-shm`, `${SQLITE}.bak`, `${SQLITE}.lock`]) {
     if (existsSync(p)) unlinkSync(p);
   }
 }
@@ -69,9 +69,34 @@ let failed = false;
 try {
   await waitHealth();
 
-  const cfgRes = await fetch(`${BASE}/api/config`, {
+  // P0: POST sem header CSRF → 403; Host inválido → 403.
+  const noCsrf = await fetch(`${BASE}/api/config`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  if (noCsrf.status !== 403) {
+    throw new Error(`POST sem CSRF deveria ser 403, veio ${noCsrf.status}`);
+  }
+  const { request } = await import("node:http");
+  const badHostStatus = await new Promise((resolveStatus, reject) => {
+    const req = request(
+      { host: HOST, port: PORT, path: "/api/health", headers: { Host: "evil.example" } },
+      (res) => {
+        res.resume();
+        resolveStatus(res.statusCode);
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  if (badHostStatus !== 403) {
+    throw new Error(`Host inválido deveria ser 403, veio ${badHostStatus}`);
+  }
+
+  const cfgRes = await fetch(`${BASE}/api/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": "1" },
     body: JSON.stringify({
       MINT: "9CpKSjqL3dgfoZoiWKLo3cJZdAEHTHVL2m1XsSqxsbXd",
       INITIAL_BUY_USD: "1.5",
@@ -92,7 +117,7 @@ try {
   // Live sem confirmação → 400
   const noAck = await fetch(`${BASE}/api/session/start`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": "1" },
     body: JSON.stringify({ mode: "live" }),
   });
   if (noAck.status !== 400) {
@@ -106,7 +131,7 @@ try {
   // Live com confirm mas sem HELIUS/key → 400 claro
   const noEnv = await fetch(`${BASE}/api/session/start`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": "1" },
     body: JSON.stringify({ mode: "live", confirmLive: true }),
   });
   if (noEnv.status !== 400) {
@@ -119,7 +144,7 @@ try {
 
   const startRes = await fetch(`${BASE}/api/session/start`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": "1" },
     body: JSON.stringify({ mode: "paper" }),
   });
   const startJson = await startRes.json();
@@ -129,7 +154,7 @@ try {
 
   const stopRes = await fetch(`${BASE}/api/session/stop`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": "1" },
     body: "{}",
   });
   const stopJson = await stopRes.json();

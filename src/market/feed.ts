@@ -1,4 +1,4 @@
-import { appConfig } from "../config.js";
+import { appConfig, effectiveTokenDecimals } from "../config.js";
 import type { MarketTick } from "../types.js";
 import {
   fetchDexScreenerPairTick,
@@ -9,7 +9,7 @@ import {
   fetchGeckoTokenTick,
 } from "./geckoterminal.js";
 import { fetchJupiterPriceTick } from "./jupiter-price.js";
-import { fmtErr } from "./http-retry.js";
+import { fetchWithTimeout, fmtErr } from "./http-retry.js";
 import { fetchJupiterQuote } from "./jupiter-quote.js";
 
 /**
@@ -30,15 +30,16 @@ async function tickFromJupiterQuote(mint: string): Promise<MarketTick> {
   if (!Number.isFinite(out) || out <= 0) {
     throw new Error("Jupiter quote-price: outAmount inválido");
   }
-  // Sem decimals do token: usamos só como índice relativo — preferir DexScreener.
-  // Aqui assumimos 6 decimals (pup); config futura pode expor TOKEN_DECIMALS.
-  const decimals = Number(process.env.TOKEN_DECIMALS ?? 6);
+  // Decimals reais vêm da triagem RPC no boot (fallback env/6).
+  const decimals = effectiveTokenDecimals();
   const tokens = out / 10 ** decimals;
   const priceUsd = appConfig.tradeUsd / tokens;
   return {
     ts: Date.now(),
     priceUsd,
     liquidityUsd: 0,
+    // Quote não traz liquidez: desconhecida ≠ zero fresco. Compras bloqueadas.
+    liquidityKnown: false,
     quoteReserveSol: null,
     volumeH1Usd: null,
     pairAddress: appConfig.poolAddress || null,
@@ -186,7 +187,7 @@ export async function checkHeliusRpc(): Promise<{
     return { ok: false, error: "HELIUS_RPC_URL ausente" };
   }
   try {
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({

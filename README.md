@@ -11,7 +11,7 @@ Bot TypeScript local para Solana: feed de preço, **grade DCA por fatias** ou **
    Ex.: buy `0.50` → `−4%` → `0.48` → `−6%` desde essa → `0.4512`.
 3. **Venda LIFO:** se o mid sobe `X%` desde o fill **daquela** fatia (topo), dispara venda **só** dessa fatia; a anterior usa o gatilho dela.
 4. **Após flat** (vendeu a última fatia): **não** compra de novo na hora. Aguarda queda `REENTRY_DROP_PCT` (default **4%**) desde o **fill da última venda**, então abre nova L1 e reinicia a ladder. Ver [`../regra-reentrada-apos-flat.md`](../regra-reentrada-apos-flat.md).
-5. **Gate breakeven:** antes de vender, quote Jupiter sell → só executa se SOL out ≥ custo da fatia + `SELL_FEE_BUFFER_SOL` + `MIN_PROFIT_SOL` (e `MIN_PROFIT_USD` se > 0). Se `%` bateu mas quote não passa → **HOLD** (não vende no prejuízo). Flatten de emergência (kill / `FLATTEN_*` / 2º Ctrl+C) ignora o gate.
+5. **Gate breakeven:** antes de vender, quote Jupiter sell → só executa se o **mínimo garantido** (`otherAmountThreshold`, não o `outAmount` esperado) ≥ custo da fatia + `SELL_FEE_BUFFER_SOL` + `MIN_PROFIT_SOL` (e `MIN_PROFIT_USD` se > 0). Idem gate Auto/pre-send. Se `%` bateu mas quote não passa → **HOLD** (não vende no prejuízo). Flatten de emergência (kill / `FLATTEN_*` / 2º Ctrl+C) ignora o gate.
 6. **`%` e `$` por nível** (`REBUY_N_*` / `SELL_N_RISE_PCT`).
 7. **Inventário = lista de fatias** (paper e live respeitam a mesma grade).
 8. Notionals com **precisão** (`roundUsd`) e **clamps** `TRADE_USD_MIN` / `TRADE_USD_MAX` (teto hard = `TRADE_USD_MAX`, default **$2**).
@@ -39,6 +39,11 @@ Recompra quando o **fill** cai **% sorteada** em `[AUTO_DROP_PCT_MIN, MAX]` vs f
 - **Nunca** cole a private key no chat, Discord, e-mail ou print. O bot **não loga** a chave.
 - `.env` está no `.gitignore` — não versionar.
 - Preferimos Jupiter **`/swap/v1/quote` + `/swap/v1/swap`**. **Não** usamos Ultra `/order` (Swap v2): tokens &lt;24h costumam ter **platform fee alta**.
+- **Impacto:** `priceImpactPct` da Jupiter é **fração 0–1** (0,02 = 2%); o bot converte p/ percentual antes de comparar com `MAX_IMPACT_PCT`. Quote com `outAmount` zero/ausente ou impacto inválido é rejeitada (nunca tratada como impacto 0).
+- **Triagem de mint (boot):** valida PublicKey, lê **decimals reais** via RPC e bloqueia freeze authority ativa, permanent delegate, transfer hook e default account state frozen (Token-2022). Mint authority ativa = aviso forte. Override consciente: `ALLOW_RISKY_MINT=true`. Em live, **round-trip** Jupiter (compra→venda hipotéticas pelo mínimo garantido) antes da 1ª compra; perda estimada &gt; `ROUND_TRIP_MAX_LOSS_PCT` (default 10%) bloqueia.
+- **Assinatura menos cega:** hosts Jupiter em allowlist HTTPS (`ALLOW_UNTRUSTED_JUPITER_HOST=true` é o override), eco da quote conferido (mints/amount), fee payer da tx deve ser a wallet e `simulateTransaction` roda antes do send live (`SKIP_TX_SIMULATION=true` só emergência).
+- **Contabilidade live:** fill usa deltas reais da tx confirmada (`meta` pre/post balances + fee) quando disponíveis; sem meta, fee conhecida (base+tip+priority reportado). Fee venue modelada **não** é somada no live (o `outAmount` já é líquido de fee de AMM — era dupla contagem).
+- **Feed:** todo fetch externo tem timeout (`HTTP_TIMEOUT_MS`, default 8s). Tick stale ou sem liquidez confiável **não** é re-carimbado como fresco: compras bloqueadas (sell/hold seguem) e kill de liquidez não usa dado velho.
 
 ## Docs (Context)
 
@@ -58,7 +63,9 @@ npm run ui
 # Stop = SIGINT sem flatten lossy
 ```
 
-- Persistência SQLite com **sql.js** (WASM) — **não** precisa de Python nem Visual Studio Build Tools no Windows.
+- Persistência SQLite com **sql.js** (WASM) — **não** precisa de Python nem Visual Studio Build Tools no Windows. Escrita atômica (temp+fsync+rename), backup `.bak` da versão anterior, lock interprocesso `.lock` e dirty tracking (close/rollback sem escrita local não sobrescreve o outro processo). **Resíduo:** sql.js é snapshot em memória por processo; se UI e motor carregam a mesma base e ambos escrevem, o último persist ainda pode apagar a escrita do outro (lost update — o lock serializa a gravação, não faz merge). Correção completa = escritor único/SQLite nativo. O `.bak` permite recuperação manual.
+- **Segurança da UI:** validação estrita de `Host`/`Origin`, header CSRF obrigatório em POST/PUT/DELETE, headers de segurança (CSP etc.) e `Cache-Control: no-store` nas APIs. Bind default `127.0.0.1`; bind externo (`UI_HOST=0.0.0.0`) é **recusado sem `UI_TOKEN`**. Com `UI_TOKEN`, abra `http://127.0.0.1:8787/?token=<token>` uma vez (frontend guarda e envia Bearer).
+- **Sessão única:** máquina de estados `idle|starting|running|stopping` com lock síncrono — dois starts concorrentes spawnam **um** filho. Stop só libera após exit confirmado; processo órfão de UI anterior ainda vivo bloqueia novo start (inclusive live) até ser encerrado manualmente.
 - Node **LTS 20 ou 22+** recomendado; Node 26 também ok com sql.js (sem prebuild nativo).
 - `PRIVATE_KEY` / `HELIUS_RPC_URL` **nunca** no formulário — só `.env` server-side. Live sem key/Helius → erro claro na UI (`LIVE_DRY_RUN=true` no `.env` permite dry-run).
 - Live na UI exige checkbox de confirmação. Paper continua o default.
@@ -157,6 +164,11 @@ PRIVATE_KEY=   # base58 da carteira dedicada — NUNCA compartilhe
 | `LIVE_SELL_COOLDOWN_MS` | Pausa sells após falha terminal (anti fee-drain) | `12000` |
 | `AUTO_L1_RETRY_COOLDOWN_MS` | Auto FLAT: cadência entre retries de L1 após fail | `10000` |
 | `LIVE_PRIORITY_FEE_CAP_LAMPORTS` | Teto de priority fee nos retries (escalate) | `200000` |
+| `HTTP_TIMEOUT_MS` | Deadline de fetch externo | `8000` |
+| `TICK_MAX_AGE_MS` | Idade máx. de tick p/ comprar (stale = só sell/hold) | `15000` |
+| `ALLOW_RISKY_MINT` | Override da triagem anti-honeypot do mint | `false` |
+| `ROUND_TRIP_MAX_LOSS_PCT` | Perda máx. estimada no round-trip pré-compra live | `10` |
+| `UI_TOKEN` | Token da UI (obrigatório p/ bind não-loopback) | *(vazio)* |
 
 ## Estrutura
 
@@ -174,13 +186,18 @@ src/
   execution/jupiter-build.ts  # /swap/v1 quote+swap (não /order)
   execution/sender.ts      # assina + Helius + confirm status/tx (+ tip cap)
   execution/live.ts        # orquestra live / dry-run + retry + saldo mint
+  execution/tx-deltas.ts   # deltas reais da tx confirmada (fee/ΔSOL/Δmint)
+  jupiter-quote-parse.ts   # parse/validação quote (impacto fração→%, threshold, eco, allowlist)
+  risk/mint-screen.ts      # triagem anti-honeypot + decimals reais + round-trip
   execution/ata-close.ts   # fecha ATA vazia pós sell-all (Token/Token-2022)
   ledger/                  # JSONL + CSV + sink SQLite opcional (sql.js, SQLITE_PATH)
 ui/
-  server.ts                # Express localhost
-  db.ts / knobs.ts / session-manager.ts
-  public/                  # form HTML Start/Stop paper
+  server.ts                # Express localhost (paper|live)
+  security.ts              # Host/Origin/CSRF/UI_TOKEN/bind
+  db.ts / knobs.ts / session-manager.ts  # sessão única idle|starting|running|stopping
+  public/                  # form HTML Start/Stop paper|live
 scripts/grid-math-smoke.mjs
 scripts/db-smoke.mjs
 scripts/ui-smoke.mjs
+scripts/p0-security-smoke.mjs  # smoke:p0 offline (impacto/UI/sessão/mint/deltas)
 ```

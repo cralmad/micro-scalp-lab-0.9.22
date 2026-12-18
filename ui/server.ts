@@ -1,8 +1,10 @@
 /**
  * UI local Express — formulário HTML + APIs Start/Stop paper|live.
- * Bind 127.0.0.1. PRIVATE_KEY nunca no form — só .env server-side.
+ * Bind 127.0.0.1 por padrão; bind externo exige UI_TOKEN.
+ * PRIVATE_KEY nunca no form — só .env server-side.
+ * Host/Origin estritos + CSRF header + token opcional (ui/security.ts).
  *
- * Uso: na pasta bot-esqueleto → npm run ui
+ * Uso: npm run ui
  */
 
 import { config as loadEnv } from "dotenv";
@@ -37,6 +39,11 @@ import {
   type SessionMode,
 } from "./session-manager.js";
 import {
+  authorizeUiRequest,
+  SECURITY_HEADERS,
+  validateBind,
+} from "./security.js";
+import {
   assertPoolMatchesMint,
   formatPoolMintCheck,
   formatResolvedPool,
@@ -48,11 +55,38 @@ loadEnv();
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.UI_PORT || 8787);
 const HOST = process.env.UI_HOST || "127.0.0.1";
+const UI_TOKEN = process.env.UI_TOKEN || "";
+
+const bindCheck = validateBind(HOST, UI_TOKEN);
+if (!bindCheck.ok) {
+  console.error(`[ui] ${bindCheck.error}`);
+  process.exit(1);
+}
 
 openDb();
 
 const app = express();
 app.disable("x-powered-by");
+// Headers de segurança + no-store nas APIs (config/sessão não cacheáveis).
+app.use((req, res, next) => {
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
+  if (req.path.startsWith("/api/")) {
+    res.setHeader("Cache-Control", "no-store");
+  }
+  next();
+});
+// Host/Origin/CSRF/token — antes de qualquer rota (inclusive estática p/ Host).
+app.use((req, res, next) => {
+  const auth = authorizeUiRequest(
+    { method: req.method, path: req.path, headers: req.headers },
+    { bindHost: HOST, uiToken: UI_TOKEN }
+  );
+  if (!auth.ok) {
+    res.status(auth.status).json({ ok: false, error: auth.error });
+    return;
+  }
+  next();
+});
 app.use(express.json({ limit: "64kb" }));
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(join(__dirname, "public")));
@@ -303,10 +337,10 @@ app.post("/api/session/start", async (req, res) => {
   }
   res.json({
     ok: true,
+    ...getRuntimeSnapshot(),
     sessionId: result.sessionId,
     poolAddress: result.poolAddress,
     poolResolvedAuto: result.poolResolvedAuto,
-    ...getRuntimeSnapshot(),
   });
 });
 

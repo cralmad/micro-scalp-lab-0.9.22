@@ -1,10 +1,15 @@
 import { appConfig } from "../config.js";
 import type { JupiterQuoteSnapshot, Side } from "../types.js";
 import {
+  fetchWithTimeout,
   fmtErr,
   isRetryableHttpError,
   withRetry,
 } from "./http-retry.js";
+import {
+  parseJupiterQuoteBody,
+  validateJupiterUrl,
+} from "../jupiter-quote-parse.js";
 
 /** ~USD notional → lamports SOL (approx via priceUsd SOL se passado; senão assume $150). */
 function solLamportsForUsd(notionalUsd: number, solPriceUsd: number): bigint {
@@ -22,6 +27,7 @@ function failQuote(
     side,
     inAmount: "0",
     outAmount: "0",
+    otherAmountThreshold: "0",
     priceImpactPct: 0,
     routeLabel: "",
     ok: false,
@@ -68,6 +74,15 @@ export async function fetchJupiterQuote(opts: {
     params.set("amount", amt.toString());
   }
 
+  const hostCheck = validateJupiterUrl(appConfig.jupiterQuoteUrl, "quote", {
+    allowUntrustedHost: appConfig.allowUntrustedJupiterHost,
+  });
+  if (!hostCheck.ok) return failQuote(opts.side, hostCheck.error);
+  const expected = {
+    inputMint: params.get("inputMint") ?? "",
+    outputMint: params.get("outputMint") ?? "",
+    amountRaw: params.get("amount") ?? "0",
+  };
   const url = `${appConfig.jupiterQuoteUrl}?${params.toString()}`;
   const attempts = Math.max(
     1,
@@ -80,7 +95,7 @@ export async function fetchJupiterQuote(opts: {
       async () => {
         let res: Response;
         try {
-          res = await fetch(url, { headers: { accept: "application/json" } });
+          res = await fetchWithTimeout(url, { headers: { accept: "application/json" } });
         } catch (err) {
           // Rede → throw p/ withRetry
           throw err instanceof Error ? err : new Error(String(err));
@@ -93,26 +108,22 @@ export async function fetchJupiterQuote(opts: {
           }
           return failQuote(opts.side, msg);
         }
-        const body = (await res.json()) as {
-          inAmount?: string;
-          outAmount?: string;
-          priceImpactPct?: string | number;
-          routePlan?: Array<{ swapInfo?: { label?: string } }>;
-          error?: string;
-        };
-        if (body.error) {
-          return failQuote(opts.side, body.error);
+        const body: unknown = await res.json();
+        const parsed = parseJupiterQuoteBody(body, expected);
+        if (!parsed.ok) {
+          return failQuote(opts.side, parsed.error ?? "quote inválida");
         }
-        const impact = Number(body.priceImpactPct ?? 0);
-        const label =
-          body.routePlan?.map((r) => r.swapInfo?.label ?? "?").join(">") ?? "";
         return {
           ts: Date.now(),
           side: opts.side,
-          inAmount: body.inAmount ?? "0",
-          outAmount: body.outAmount ?? "0",
-          priceImpactPct: Number.isFinite(impact) ? impact : 0,
-          routeLabel: label,
+          inAmount: parsed.inAmount,
+          outAmount: parsed.outAmount,
+          otherAmountThreshold: parsed.otherAmountThreshold,
+          inputMint: parsed.inputMint,
+          outputMint: parsed.outputMint,
+          // Percentual (fração Jupiter × 100) — gate MAX_IMPACT_PCT.
+          priceImpactPct: parsed.priceImpactPct,
+          routeLabel: parsed.routeLabel,
           ok: true,
         };
       },
