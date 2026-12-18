@@ -408,7 +408,7 @@ export const appConfig = {
   /** V2: repetição frenética, gates físicos, sem score/cooldown longo. */
   oppV2: bool("OPP_V2", true),
   oppMinAmplitudePct: Math.max(0, num("OPP_MIN_AMPLITUDE_PCT", 4)),
-  oppMinMicroDipPct: Math.max(0, num("OPP_MIN_MICRO_DIP_PCT", 5)),
+  oppMinMicroDipPct: Math.max(0, num("OPP_MIN_MICRO_DIP_PCT", 12)),
   oppMaxMicroDipPct: Math.max(5, num("OPP_MAX_MICRO_DIP_PCT", 35)),
   oppMaxPosInRange: Math.min(1, Math.max(0, num("OPP_MAX_POS_IN_RANGE", 0.6))),
   /** Lote padrão / lote forte (score alto). Teto duro continua AUTO_MAX_SOL. */
@@ -578,9 +578,9 @@ export const appConfig = {
   feeFloorPct: num("FEE_FLOOR_PCT", 5.9),
   bePct: num("BE_PCT", num("FEE_FLOOR_PCT", 5.9)),
   /** Fee venue modelada por lado (PumpSwap mcap baixa = 1,25%). */
-  venueFeePct: num("VENUE_FEE_PCT", 1.25),
+  venueFeePct: num("VENUE_FEE_PCT", oppDefault("VENUE_FEE_PCT", 1.25, 0.35)),
   /** Slip modelo por lado (%). */
-  modelSlipPct: num("MODEL_SLIP_PCT", 0.4),
+  modelSlipPct: num("MODEL_SLIP_PCT", oppDefault("MODEL_SLIP_PCT", 0.4, 0.3)),
   /** Fonte de preço: dexscreener | geckoterminal | jupiter */
   priceSource: (str("PRICE_SOURCE", "dexscreener").toLowerCase() as
     | "dexscreener"

@@ -142,7 +142,7 @@ export const DEFAULT_KNOBS: Record<AllowedKnob, string> = {
   OPP_REQUIRE_VOL_ACCEL_BURST: "true",
   OPP_V2: "true",
   OPP_MIN_AMPLITUDE_PCT: "4",
-  OPP_MIN_MICRO_DIP_PCT: "5",
+  OPP_MIN_MICRO_DIP_PCT: "12",
   OPP_MAX_MICRO_DIP_PCT: "35",
   OPP_MAX_POS_IN_RANGE: "0.6",
   OPP_STRONG_SCORE: "75",

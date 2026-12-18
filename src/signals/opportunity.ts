@@ -185,8 +185,8 @@ export function evaluateOpportunity(
       fails.push(
         `posRange ${posInRange.toFixed(2)} > ${cfg.maxPosInRange} (perto do topo 10m)`
       );
-    if (trend10Pct <= -25)
-      fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ -25% (faca)`);
+    if (trend10Pct <= -12)
+      fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ -12% (faca)`);
   } else {
     // Hard gates v1 (legado).
     if (vol10 < cfg.minVol10Usd)
