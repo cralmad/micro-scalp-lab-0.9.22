@@ -224,6 +224,12 @@ let oppPeakNetPct = -100;
 /** Timestamp da última saída flat (janela de reentrada opp). */
 let lastExitAtMs = 0;
 let oppLastSnapshotEventAtMs = 0;
+/** Opportunity: kind da saída em curso (p/ armar cooldown pós hard-stop). */
+let oppPendingExitKind: OpportunityExitKind | null = null;
+/** Timestamp do último hard-stop flat (cooldown anti-reentrada-vingança). */
+let oppLastStopAtMs = 0;
+/** true até a 1ª reentrada pós-stop: exige score ≥ OPP_POST_STOP_MIN_SCORE. */
+let oppPostStopGuard = false;
 let oppSolPriceRefreshedAtMs = 0;
 const liqHistory: LiqSample[] = [];
 let lossesStreak = 0;
@@ -2329,6 +2335,7 @@ async function runAutoTick(
       });
       if (exit.sell) {
         oppForceExit = true;
+        oppPendingExitKind = exit.kind;
         decision = { action: "sell_all", reason: exit.reason };
         appendEvent(paths, {
           type: "opp_exit_trigger",
@@ -2367,6 +2374,8 @@ async function runAutoTick(
           maxDipPct: appConfig.oppMaxDipPct,
           minScore: appConfig.oppMinScore,
           strongScore: appConfig.oppStrongScore,
+          minBurstVolAccel: appConfig.oppMinBurstVolAccel,
+          minBurstBuyPressure: appConfig.oppMinBurstBuyPressure,
         });
         const nowMs = Date.now();
         if (nowMs - oppLastSnapshotEventAtMs >= 30_000 || verdict.pass) {
@@ -2386,6 +2395,27 @@ async function runAutoTick(
             log(`OPP aguardando padrão: ${verdict.detail}`);
           }
           return;
+        }
+        // Pós hard-stop (paper SAKURA: reentrou 4s após stop e perdeu de
+        // novo): cooldown duro + 1ª reentrada só com score reforçado.
+        if (oppPostStopGuard) {
+          const sinceStopMs = nowMs - oppLastStopAtMs;
+          if (sinceStopMs < appConfig.oppStopCooldownMs) {
+            if (pollCount % 5 === 0) {
+              log(
+                `OPP cooldown pós-stop: ${Math.ceil((appConfig.oppStopCooldownMs - sinceStopMs) / 1000)}s restantes — sem reentrada-vingança (score ${verdict.score})`
+              );
+            }
+            return;
+          }
+          if (verdict.score < appConfig.oppPostStopMinScore) {
+            if (pollCount % 5 === 0) {
+              log(
+                `OPP reentrada pós-stop exige score ≥${appConfig.oppPostStopMinScore} (atual ${verdict.score}) — aguarda`
+              );
+            }
+            return;
+          }
         }
         // Janela viva de reentrada: expirou → só padrão FORTE reabre.
         const sinceExitMs = lastExitAtMs > 0 ? nowMs - lastExitAtMs : 0;
@@ -2425,6 +2455,7 @@ async function runAutoTick(
           notionalSol: sizeSol,
         };
         log(`OPP ENTRADA: ${decision.reason}`);
+        oppPostStopGuard = false;
       } catch (err) {
         if (pollCount === 1 || pollCount % 5 === 0) {
           log(`OPP snapshot indisponível — sem entrada (fail-closed): ${String(err)}`);
@@ -2581,6 +2612,14 @@ async function runAutoTick(
       resetAutoCycle();
       lastExitUsd = exitRef;
       lastExitAtMs = Date.now();
+      if (isOppStrategy() && oppPendingExitKind === "hard_stop") {
+        oppLastStopAtMs = lastExitAtMs;
+        oppPostStopGuard = true;
+        log(
+          `OPP hard-stop flat: cooldown ${Math.round(appConfig.oppStopCooldownMs / 60000)}min + reentrada só score ≥${appConfig.oppPostStopMinScore}`
+        );
+      }
+      oppPendingExitKind = null;
 
       // Rodada única ON + lucro: encerra sessão — sem reentrada / novas compras.
       if (win && appConfig.autoSingleRound) {

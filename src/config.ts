@@ -376,8 +376,23 @@ export const appConfig = {
   oppMinTrend10Pct: num("OPP_MIN_TREND10_PCT", -5),
   oppMinDipPct: Math.max(0, num("OPP_MIN_DIP_PCT", 5)),
   oppMaxDipPct: Math.max(5, num("OPP_MAX_DIP_PCT", 45)),
-  oppMinScore: Math.min(100, Math.max(0, num("OPP_MIN_SCORE", 55))),
+  oppMinScore: Math.min(100, Math.max(0, num("OPP_MIN_SCORE", 60))),
   oppStrongScore: Math.min(100, Math.max(0, num("OPP_STRONG_SCORE", 75))),
+  /** Burst mínimo de entrada: volAccel1m ≥ 0.8x OU buy pressure m5 ≥ 55%. */
+  oppMinBurstVolAccel: Math.max(0, num("OPP_MIN_BURST_VOL_ACCEL", 0.8)),
+  oppMinBurstBuyPressure: Math.min(
+    1,
+    Math.max(0, num("OPP_MIN_BURST_BUY_PRESSURE", 0.55))
+  ),
+  /** Pós hard-stop: cooldown sem reentrada + score mínimo p/ reentrar. */
+  oppStopCooldownMs: Math.max(
+    0,
+    Math.floor(num("OPP_STOP_COOLDOWN_MS", 5 * 60_000))
+  ),
+  oppPostStopMinScore: Math.min(
+    100,
+    Math.max(0, num("OPP_POST_STOP_MIN_SCORE", 65))
+  ),
   /** Lote padrão / lote forte (score alto). Teto duro continua AUTO_MAX_SOL. */
   oppBuySol: Math.max(0.001, num("OPP_BUY_SOL", 0.05)),
   oppBuySolStrong: Math.max(0.001, num("OPP_BUY_SOL_STRONG", 0.1)),
@@ -721,6 +736,8 @@ export function formatOpportunitySummary(): string {
     `score≥${c.oppMinScore} (forte≥${c.oppStrongScore}) | lote ${c.oppBuySol}/${c.oppBuySolStrong} SOL tetoOp=${c.autoMaxSol} | ` +
     `TP +${c.oppTakeProfitPct}% SL −${c.oppStopLossPct}% time-stop ${Math.round(c.oppTimeStopMs / 1000)}s ` +
     `trailing arma +${c.oppTrailingArmPct}%/−${c.oppTrailingGivebackPp}pp BE arma +${c.oppBreakevenArmPct}% | ` +
+    `burst volAccel≥${c.oppMinBurstVolAccel}x ou buyPress≥${Math.round(c.oppMinBurstBuyPressure * 100)}% | ` +
+    `pós-stop cooldown ${Math.round(c.oppStopCooldownMs / 60000)}min + score≥${c.oppPostStopMinScore} | ` +
     `rebuy=${c.oppAllowRebuy ? "ON" : "OFF"} reentrada≤${Math.round(c.oppReentryWindowMs / 60000)}min | ` +
     `defaults afrouxados: MIN_LIQ=$${c.minLiqUsd} MIN_QUOTE=${c.minQuoteSol}SOL IMPACT≤${c.maxImpactPct}% SLIP=${c.maxSlippageBps}bps`
   );

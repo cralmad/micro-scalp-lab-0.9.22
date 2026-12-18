@@ -38,6 +38,9 @@ export interface OpportunityConfig {
   maxDipPct: number;
   minScore: number;
   strongScore: number;
+  /** Burst mínimo: volAccel1m ≥ isto OU buyPressureM5 ≥ minBurstBuyPressure. */
+  minBurstVolAccel: number;
+  minBurstBuyPressure: number;
 }
 
 export interface OpportunityVerdict {
@@ -170,6 +173,19 @@ export function evaluateOpportunity(
   );
 
   if (score < cfg.minScore) fails.push(`score ${score} < ${cfg.minScore}`);
+
+  // Burst mínimo (calibração paper SAKURA 2026-12-18): volume/tendência/dip
+  // sem fluxo chegando = entrada borderline. Exige aceleração de volume 1m
+  // OU pressão compradora m5; sem nenhum dos dois sinais = fail-closed.
+  const burstOk =
+    (volAccel1m != null && volAccel1m >= cfg.minBurstVolAccel) ||
+    (buyPressureM5 != null && buyPressureM5 >= cfg.minBurstBuyPressure);
+  if (!burstOk)
+    fails.push(
+      `burst fraco: volAccel=${volAccel1m?.toFixed(2) ?? "—"}x < ${cfg.minBurstVolAccel}x e buyPress=${
+        buyPressureM5 != null ? (buyPressureM5 * 100).toFixed(0) + "%" : "—"
+      } < ${(cfg.minBurstBuyPressure * 100).toFixed(0)}%`
+    );
 
   const pass = fails.length === 0;
   const metrics = {

@@ -109,6 +109,18 @@
           <label data-tip="Score: volume+dip+tendência+burst de fluxo+estrutura.">OPP_MIN_SCORE — Score mín. (0–100)
             <input name="OPP_MIN_SCORE" type="number" step="1" title="Score: volume+dip+tendência+burst de fluxo+estrutura." />
           </label>
+          <label data-tip="Burst mínimo: aceleração de volume 1m OU buy pressure m5. Sem fluxo chegando, não entra.">OPP_MIN_BURST_VOL_ACCEL — Burst volAccel mín. (x)
+            <input name="OPP_MIN_BURST_VOL_ACCEL" type="number" step="0.1" title="Burst mínimo: aceleração de volume 1m OU buy pressure m5." />
+          </label>
+          <label data-tip="0.55 = 55% das txns m5 são compras. Alternativa ao volAccel p/ burst.">OPP_MIN_BURST_BUY_PRESSURE — Burst buy pressure mín. (0–1)
+            <input name="OPP_MIN_BURST_BUY_PRESSURE" type="number" step="0.01" title="0.55 = 55% das txns m5 são compras." />
+          </label>
+          <label data-tip="300000 = 5min sem reentrada após hard stop (anti-vingança).">OPP_STOP_COOLDOWN_MS — Cooldown pós-stop (ms)
+            <input name="OPP_STOP_COOLDOWN_MS" type="number" step="60000" title="300000 = 5min sem reentrada após hard stop." />
+          </label>
+          <label data-tip="1ª reentrada após hard stop só com score reforçado.">OPP_POST_STOP_MIN_SCORE — Score mín. pós-stop
+            <input name="OPP_POST_STOP_MIN_SCORE" type="number" step="1" title="1ª reentrada após hard stop só com score reforçado." />
+          </label>
           <label data-tip="Acima disso usa OPP_BUY_SOL_STRONG.">OPP_STRONG_SCORE — Score forte (lote maior)
             <input name="OPP_STRONG_SCORE" type="number" step="1" title="Acima disso usa OPP_BUY_SOL_STRONG." />
           </label>

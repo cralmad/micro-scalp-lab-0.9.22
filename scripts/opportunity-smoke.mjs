@@ -7,7 +7,8 @@ import {
 
 const cfg = {
   minVol10Usd: 15_000, minTrend10Pct: -5, minDipPct: 5,
-  maxDipPct: 45, minScore: 55, strongScore: 75,
+  maxDipPct: 45, minScore: 60, strongScore: 75,
+  minBurstVolAccel: 0.8, minBurstBuyPressure: 0.55,
 };
 const exitCfg = {
   takeProfitPct: 5.5, stopLossPct: 8, timeStopMs: 12 * 60_000,
@@ -34,7 +35,7 @@ const winner = mk(
 );
 const v1 = evaluateOpportunity(winner, flow, cfg);
 assert.equal(v1.pass, true, `padrão vencedor deveria passar: ${v1.detail}`);
-assert.ok(v1.score >= 55, v1.detail);
+assert.ok(v1.score >= 60, v1.detail);
 
 // 2) Chasing no topo: dip <5% → rejeita mesmo com volume.
 const chasing = mk([100, 105, 110, 115, 120, 124, 127, 129, 130, 131], 4_000);
@@ -58,6 +59,20 @@ assert.ok(v4.fails.some((f) => f.includes("vol10")), v4.detail);
 const flatVol = mk([100, 108, 118, 126, 132, 128, 122, 118, 117, 118.5], 3_200);
 const v5 = evaluateOpportunity(flatVol, null, cfg);
 assert.ok(v1.score > v5.score, `burst deveria pontuar mais: ${v1.score} vs ${v5.score}`);
+
+// 6) Burst fraco (caso SAKURA trade 1): volume/tendência/dip ok, mas
+// volAccel ~0 e buy pressure 50% → rejeita mesmo com score alto.
+const noBurstFlow = { ...flow, buysM5: 50, sellsM5: 50 };
+const fadingVol = mk(
+  [100, 108, 118, 126, 132, 128, 122, 118, 117, 118.5],
+  [5000, 4500, 4000, 3500, 3000, 2500, 2000, 1500, 1000, 500]
+);
+const v6 = evaluateOpportunity(fadingVol, noBurstFlow, cfg);
+assert.equal(v6.pass, false, v6.detail);
+assert.ok(v6.fails.some((f) => f.includes("burst")), v6.detail);
+// Burst via buy pressure sozinha resgata (volAccel fraco, pressão 64%).
+const v7 = evaluateOpportunity(fadingVol, flow, cfg);
+assert.ok(!v7.fails.some((f) => f.includes("burst")), v7.detail);
 
 // Saídas
 const ex = (netPct, peakNetPct, heldMs) =>

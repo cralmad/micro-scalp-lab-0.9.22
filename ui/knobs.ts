@@ -44,6 +44,10 @@ export const ALLOWED_KNOBS = [
   "OPP_MIN_DIP_PCT",
   "OPP_MAX_DIP_PCT",
   "OPP_MIN_SCORE",
+  "OPP_MIN_BURST_VOL_ACCEL",
+  "OPP_MIN_BURST_BUY_PRESSURE",
+  "OPP_STOP_COOLDOWN_MS",
+  "OPP_POST_STOP_MIN_SCORE",
   "OPP_STRONG_SCORE",
   "OPP_BUY_SOL",
   "OPP_BUY_SOL_STRONG",
@@ -120,7 +124,11 @@ export const DEFAULT_KNOBS: Record<AllowedKnob, string> = {
   OPP_MIN_TREND10_PCT: "-5",
   OPP_MIN_DIP_PCT: "5",
   OPP_MAX_DIP_PCT: "45",
-  OPP_MIN_SCORE: "55",
+  OPP_MIN_SCORE: "60",
+  OPP_MIN_BURST_VOL_ACCEL: "0.8",
+  OPP_MIN_BURST_BUY_PRESSURE: "0.55",
+  OPP_STOP_COOLDOWN_MS: "300000",
+  OPP_POST_STOP_MIN_SCORE: "65",
   OPP_STRONG_SCORE: "75",
   OPP_BUY_SOL: "0.05",
   OPP_BUY_SOL_STRONG: "0.1",
@@ -209,6 +217,8 @@ export const SAFETY_KNOB_FLOOR: Partial<
   LIVE_EXEC_FAIL_MAX: { fill: "3" },
   LIVE_SELL_COOLDOWN_MS: { fill: "12000" },
   LIVE_SWAP_RETRIES: { fill: "3" },
+  // Calibração paper SAKURA: score 55 era borderline — piso 60 na UI.
+  OPP_MIN_SCORE: { min: 60, fill: "60" },
 };
 
 /** Lista de keys de safety para reset manual. */
