@@ -387,16 +387,16 @@ export const appConfig = {
   /** Pós hard-stop: cooldown sem reentrada + score mínimo p/ reentrar. */
   oppStopCooldownMs: Math.max(
     0,
-    Math.floor(num("OPP_STOP_COOLDOWN_MS", 5 * 60_000))
+    Math.floor(num("OPP_STOP_COOLDOWN_MS", 60_000))
   ),
   oppPostStopMinScore: Math.min(
     100,
-    Math.max(0, num("OPP_POST_STOP_MIN_SCORE", 65))
+    Math.max(0, num("OPP_POST_STOP_MIN_SCORE", 0))
   ),
   /** Pós take-profit: cooldown anti chasing pós-win (paper LUIGI T3). */
   oppTpCooldownMs: Math.max(
     0,
-    Math.floor(num("OPP_TP_COOLDOWN_MS", 3 * 60_000))
+    Math.floor(num("OPP_TP_COOLDOWN_MS", 0))
   ),
   /** Score mínimo c/ burst só de buy pressure (sem aceleração de volume). */
   oppWeakBurstMinScore: Math.min(
@@ -405,13 +405,19 @@ export const appConfig = {
   ),
   /** Burst só por aceleração de volume (buy pressure anti-preditiva). */
   oppRequireVolAccelBurst: bool("OPP_REQUIRE_VOL_ACCEL_BURST", true),
+  /** V2: repetição frenética, gates físicos, sem score/cooldown longo. */
+  oppV2: bool("OPP_V2", true),
+  oppMinAmplitudePct: Math.max(0, num("OPP_MIN_AMPLITUDE_PCT", 4)),
+  oppMinMicroDipPct: Math.max(0, num("OPP_MIN_MICRO_DIP_PCT", 5)),
+  oppMaxMicroDipPct: Math.max(5, num("OPP_MAX_MICRO_DIP_PCT", 35)),
+  oppMaxPosInRange: Math.min(1, Math.max(0, num("OPP_MAX_POS_IN_RANGE", 0.6))),
   /** Lote padrão / lote forte (score alto). Teto duro continua AUTO_MAX_SOL. */
   oppBuySol: Math.max(0.001, num("OPP_BUY_SOL", 0.05)),
   oppBuySolStrong: Math.max(0.001, num("OPP_BUY_SOL_STRONG", 0.1)),
   /** Saídas cirúrgicas (% líquido vs custo da operação). */
   oppTakeProfitPct: Math.max(0.5, num("OPP_TAKE_PROFIT_PCT", 5.5)),
   oppStopLossPct: Math.max(1, num("OPP_STOP_LOSS_PCT", 8)),
-  oppTimeStopMs: Math.max(0, Math.floor(num("OPP_TIME_STOP_MS", 12 * 60_000))),
+  oppTimeStopMs: Math.max(0, Math.floor(num("OPP_TIME_STOP_MS", 150_000))),
   oppTrailingArmPct: Math.max(1, num("OPP_TRAILING_ARM_PCT", 8)),
   oppTrailingGivebackPp: Math.max(0.5, num("OPP_TRAILING_GIVEBACK_PP", 4)),
   oppBreakevenArmPct: Math.max(0.5, num("OPP_BREAKEVEN_ARM_PCT", 4)),

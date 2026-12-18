@@ -45,6 +45,12 @@ export interface OpportunityConfig {
   weakBurstMinScore: number;
   /** true: burst exige aceleração de volume; buy pressure não resgata. */
   requireVolAccelBurst: boolean;
+  /** V2 (reanálise carteira): gates físicos, repetição frenética, sem score. */
+  v2: boolean;
+  minAmplitudePct: number;
+  minMicroDipPct: number;
+  maxMicroDipPct: number;
+  maxPosInRange: number;
 }
 
 export interface OpportunityVerdict {
@@ -65,6 +71,9 @@ export interface OpportunityVerdict {
     greenStreak: number;
     higherLows: boolean;
     velocity5mPct: number | null;
+    amplitudePct: number;
+    microDip3Pct: number;
+    posInRange: number;
   };
   detail: string;
 }
@@ -93,6 +102,7 @@ export function evaluateOpportunity(
         dipFromHigh10Pct: 0, range10Pct: 0, volAccel1m: null,
         volAccel3m: null, buyPressureM5: null, txnAccel: null,
         greenStreak: 0, higherLows: false, velocity5mPct: null,
+        amplitudePct: 0, microDip3Pct: 0, posInRange: 0,
       },
       detail: "sem histórico 1m suficiente p/ padrão vencedor",
     };
@@ -144,15 +154,50 @@ export function evaluateOpportunity(
   const c5ago = last10[last10.length - 6];
   const velocity5mPct = c5ago ? (last.close / c5ago.close - 1) * 100 : null;
 
-  // Hard gates do padrão (não negociáveis sem mudar config).
-  if (vol10 < cfg.minVol10Usd)
-    fails.push(`vol10 $${vol10.toFixed(0)} < $${cfg.minVol10Usd}`);
-  if (trend10Pct <= cfg.minTrend10Pct)
-    fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ ${cfg.minTrend10Pct}% (faca)`);
-  if (dipPct < cfg.minDipPct)
-    fails.push(`dip ${dipPct.toFixed(1)}% < ${cfg.minDipPct}% (chasing topo)`);
-  if (dipPct > cfg.maxDipPct)
-    fails.push(`dip ${dipPct.toFixed(1)}% > ${cfg.maxDipPct}% (colapso, não dip)`);
+  // Métricas v2 (reanálise 2026-12-18): amplitude média/candle, micro-dip
+  // vs topo de 3min, posição no range de 10min — discriminaram win/loss
+  // na carteira (amplitude 7,8 vs 6,2; micro-dip −10,1 vs −6,1; pos≤0,4:
+  // 65% win). Score/burst/cooldown longo = anti-padrão (repetição é o edge).
+  const amplitudePct =
+    last10.reduce((s, c) => s + ((c.high - c.low) / c.close) * 100, 0) /
+    last10.length;
+  const high3 = Math.max(...last10.slice(-3).map((c) => c.high));
+  const microDip3Pct = (1 - last.close / high3) * 100;
+  const posInRange =
+    high10 > low10 ? (last.close - low10) / (high10 - low10) : 0.5;
+
+  if (cfg.v2) {
+    if (vol10 < cfg.minVol10Usd)
+      fails.push(`vol10 $${vol10.toFixed(0)} < $${cfg.minVol10Usd}`);
+    if (amplitudePct < cfg.minAmplitudePct)
+      fails.push(
+        `amplitude ${amplitudePct.toFixed(1)}% < ${cfg.minAmplitudePct}% (sem oscilação frenética)`
+      );
+    if (microDip3Pct < cfg.minMicroDipPct)
+      fails.push(
+        `micro-dip3 ${microDip3Pct.toFixed(1)}% < ${cfg.minMicroDipPct}% (chasing topo local)`
+      );
+    if (microDip3Pct > cfg.maxMicroDipPct)
+      fails.push(
+        `micro-dip3 ${microDip3Pct.toFixed(1)}% > ${cfg.maxMicroDipPct}% (colapso)`
+      );
+    if (posInRange > cfg.maxPosInRange)
+      fails.push(
+        `posRange ${posInRange.toFixed(2)} > ${cfg.maxPosInRange} (perto do topo 10m)`
+      );
+    if (trend10Pct <= -25)
+      fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ -25% (faca)`);
+  } else {
+    // Hard gates v1 (legado).
+    if (vol10 < cfg.minVol10Usd)
+      fails.push(`vol10 $${vol10.toFixed(0)} < $${cfg.minVol10Usd}`);
+    if (trend10Pct <= cfg.minTrend10Pct)
+      fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ ${cfg.minTrend10Pct}% (faca)`);
+    if (dipPct < cfg.minDipPct)
+      fails.push(`dip ${dipPct.toFixed(1)}% < ${cfg.minDipPct}% (chasing topo)`);
+    if (dipPct > cfg.maxDipPct)
+      fails.push(`dip ${dipPct.toFixed(1)}% > ${cfg.maxDipPct}% (colapso, não dip)`);
+  }
 
   // Score 0–100: qualidade da oscilação + burst de fluxo.
   const volScore = 25 * clamp01(Math.log10(Math.max(vol10, 1) / 1_000) / Math.log10(60));
@@ -176,7 +221,8 @@ export function evaluateOpportunity(
     volScore + dipScore + trendScore + burstScore + pressureScore + structureScore
   );
 
-  if (score < cfg.minScore) fails.push(`score ${score} < ${cfg.minScore}`);
+  if (!cfg.v2 && score < cfg.minScore)
+    fails.push(`score ${score} < ${cfg.minScore}`);
 
   // Burst mínimo (calibração paper SAKURA 2026-12-18): volume/tendência/dip
   // sem fluxo chegando = entrada borderline. Exige aceleração de volume 1m
@@ -191,11 +237,11 @@ export function evaluateOpportunity(
   // sem aceleração de volume, exige score reforçado. O win do dia tinha
   // volAccel 2,35x; os stops rápidos, 0,15x/0,02x.
   const volumeBurst = volAccel1m != null && volAccel1m >= cfg.minBurstVolAccel;
-  if (burstOk && !volumeBurst && score < cfg.weakBurstMinScore)
+  if (!cfg.v2 && burstOk && !volumeBurst && score < cfg.weakBurstMinScore)
     fails.push(
       `burst só buy pressure (volAccel=${volAccel1m?.toFixed(2) ?? "—"}x) exige score ≥${cfg.weakBurstMinScore} (atual ${score})`
     );
-  if (!burstOk)
+  if (!cfg.v2 && !burstOk)
     fails.push(
       cfg.requireVolAccelBurst
         ? `burst fraco: volAccel=${volAccel1m?.toFixed(2) ?? "—"}x < ${cfg.minBurstVolAccel}x (buyPress não resgata)`
@@ -218,13 +264,17 @@ export function evaluateOpportunity(
     greenStreak,
     higherLows,
     velocity5mPct,
+    amplitudePct,
+    microDip3Pct,
+    posInRange,
   };
   const detail =
     `opp score=${score} vol10=$${vol10.toFixed(0)} trend10=${trend10Pct.toFixed(1)}% ` +
     `dip=-${dipPct.toFixed(1)}% range=${range10Pct.toFixed(0)}% ` +
     `volAccel=${volAccel1m?.toFixed(2) ?? "—"}x txnAccel=${txnAccel?.toFixed(2) ?? "—"}x ` +
     `buyPress=${buyPressureM5 != null ? (buyPressureM5 * 100).toFixed(0) + "%" : "—"} ` +
-    `green=${greenStreak} HL=${higherLows ? "sim" : "não"}` +
+    `green=${greenStreak} HL=${higherLows ? "sim" : "não"} ` +
+    `ampl=${amplitudePct.toFixed(1)}% microDip3=-${microDip3Pct.toFixed(1)}% pos=${posInRange.toFixed(2)}` +
     (fails.length ? ` | FAIL: ${fails.join("; ")}` : " | PADRÃO VENCEDOR ✓");
   return { pass, strong: pass && score >= cfg.strongScore, score, fails, metrics, detail };
 }

@@ -8,7 +8,8 @@ import {
 const cfg = {
   minVol10Usd: 15_000, minTrend10Pct: -5, minDipPct: 5,
   maxDipPct: 45, minScore: 60, strongScore: 75,
-  minBurstVolAccel: 0.8, minBurstBuyPressure: 0.55, weakBurstMinScore: 65, requireVolAccelBurst: true,
+  minBurstVolAccel: 0.8, minBurstBuyPressure: 0.55, weakBurstMinScore: 65, requireVolAccelBurst: true, v2: false,
+  minAmplitudePct: 4, minMicroDipPct: 5, maxMicroDipPct: 35, maxPosInRange: 0.6,
 };
 const exitCfg = {
   takeProfitPct: 5.5, stopLossPct: 8, timeStopMs: 12 * 60_000,
@@ -79,6 +80,19 @@ const v8 = evaluateOpportunity(fadingVol, flow, {
   ...cfg, requireVolAccelBurst: false,
 });
 assert.ok(!v8.fails.some((f) => f.includes("burst fraco")), v8.detail);
+
+// V2: gates físicos, sem score/burst — winner passa; chasing falha.
+const cfgV2 = { ...cfg, v2: true };
+const v2winner = mk(
+  [100, 108, 118, 126, 132, 128, 124, 126, 122, 114],
+  [2000, 2500, 3000, 3500, 4000, 3000, 2500, 2800, 4200, 6500]
+);
+const vv1 = evaluateOpportunity(v2winner, null, cfgV2);
+assert.equal(vv1.pass, true, vv1.detail);
+const vv2 = evaluateOpportunity(chasing, null, cfgV2);
+assert.equal(vv2.pass, false, vv2.detail);
+const vv3 = evaluateOpportunity(dead, null, cfgV2);
+assert.equal(vv3.pass, false, vv3.detail);
 
 // Saídas
 const ex = (netPct, peakNetPct, heldMs) =>
