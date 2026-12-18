@@ -1,0 +1,382 @@
+:root {
+  --bg: #12151a;
+  --panel: #1a1f27;
+  --border: #2c3440;
+  --text: #e8edf4;
+  --muted: #9aa6b5;
+  --accent: #3d9a6a;
+  --warn: #c9a227;
+  --danger: #c45c5c;
+  --font: "IBM Plex Sans", "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", "Consolas", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font);
+  background:
+    radial-gradient(ellipse at top, #1c2430 0%, transparent 55%),
+    var(--bg);
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.wrap {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 1.5rem 1rem 3rem;
+}
+
+.head h1 {
+  margin: 0;
+  font-size: 1.6rem;
+  letter-spacing: -0.02em;
+}
+
+.sub {
+  color: var(--muted);
+  margin: 0.35rem 0 0.75rem;
+}
+
+.badge {
+  display: inline-block;
+  margin: 0;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.badge.running {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.badge.running.live {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.warn {
+  border-left: 3px solid var(--warn);
+  background: #221e12;
+  padding: 0.75rem 1rem;
+  margin: 1rem 0 1.25rem;
+  color: #f0e6c0;
+  font-size: 0.92rem;
+}
+
+.envHint {
+  margin: 0.25rem 0 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.envHint.ok {
+  color: var(--accent);
+}
+
+.form fieldset {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  margin: 0 0 1rem;
+  padding: 0.85rem 1rem 1rem;
+}
+
+.form legend {
+  padding: 0 0.35rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.form label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-bottom: 0.65rem;
+}
+
+.form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 0.35rem 0.85rem;
+}
+
+.form input,
+.form select {
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  color: var(--text);
+  background: #0e1116;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.4rem 0.5rem;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: #242b35;
+  color: var(--text);
+  padding: 0.45rem 0.85rem;
+  border-radius: 4px;
+}
+
+button.primary {
+  background: #234a36;
+  border-color: var(--accent);
+}
+
+button.danger {
+  background: #4a2323;
+  border-color: var(--danger);
+}
+
+button.disabled,
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.msg {
+  min-height: 1.2em;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.msg.err {
+  color: var(--danger);
+}
+
+.msg.ok {
+  color: var(--accent);
+}
+
+.msg.warn {
+  color: var(--warn);
+}
+
+.hint {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.poolResolveRow {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.15rem 0 0.35rem;
+}
+
+button.ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+button.ghost:hover {
+  color: var(--text);
+  border-color: var(--muted);
+}
+
+.fieldNote {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+/* Tooltips PT-BR (0.9.22): title nativo + data-tip visual no hover */
+label[data-tip],
+button[title] {
+  cursor: help;
+}
+
+label[data-tip] {
+  position: relative;
+}
+
+@media (hover: hover) {
+  label[data-tip]:hover::after,
+  label[data-tip]:focus-within::after {
+    content: attr(data-tip);
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(100% - 0.15rem);
+    z-index: 20;
+    margin-top: 0.15rem;
+    padding: 0.45rem 0.55rem;
+    background: #0b0e13;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    font-size: 0.72rem;
+    font-weight: 400;
+    line-height: 1.35;
+    white-space: normal;
+    pointer-events: none;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  }
+}
+
+#autoFields[hidden],
+#gridFields[hidden] {
+  display: none;
+}
+
+button.autoOn {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.liveDialog {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 1.1rem 1.25rem;
+  max-width: 420px;
+}
+
+.liveDialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.liveDialog h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.1rem;
+}
+
+.liveDialog p {
+  margin: 0.4rem 0;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.liveDialog .check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.85rem 0 1rem;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.liveDialog .check input {
+  margin-top: 0.2rem;
+}
+
+.panel {
+  margin-top: 1.25rem;
+}
+
+.panel h2 {
+  margin: 0 0 0.4rem;
+  font-size: 1rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* Sessão / Trades: fechados por padrão (0.9.21) — menos scroll */
+.panelCollapsible details {
+  margin: 0;
+}
+
+.panelCollapsible summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  margin: 0 0 0.4rem;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--muted);
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.panelCollapsible summary::-webkit-details-marker {
+  display: none;
+}
+
+.panelCollapsible summary::before {
+  content: "▸";
+  font-size: 0.75rem;
+  color: var(--muted);
+  transition: transform 0.12s ease;
+}
+
+.panelCollapsible details[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.panelCollapsible .panelTitle {
+  color: var(--muted);
+}
+
+.panelCollapsible details[open] > summary {
+  margin-bottom: 0.4rem;
+}
+
+.panelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.4rem;
+}
+
+.panelHead h2 {
+  margin: 0;
+}
+
+.panelActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  justify-content: flex-end;
+}
+
+button.small {
+  padding: 0.25rem 0.55rem;
+  font-size: 0.8rem;
+}
+
+pre {
+  margin: 0;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.75rem;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.logs {
+  max-height: 280px;
+}

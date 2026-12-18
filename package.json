@@ -1,0 +1,48 @@
+{
+  "name": "micro-scalp-lab",
+  "version": "0.9.22",
+  "private": true,
+  "description": "Lab local Solana: grade DCA + modo Auto. 0.9.22: KILL_MIN_QUOTE_SOL na UI + tooltips PT-BR. 0.9.21: Sessão/Trades colapsáveis. Paper default / live micro Jupiter. UI Express+SQLite (sql.js).",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "paper": "MODE=paper tsx src/index.ts",
+    "live": "MODE=live tsx src/index.ts",
+    "ui": "tsx ui/server.ts",
+    "typecheck": "tsc --noEmit",
+    "smoke:grid-math": "node scripts/grid-math-smoke.mjs",
+    "smoke:jupiter-errors": "tsx scripts/jupiter-errors-smoke.mjs",
+    "smoke:fill-sanity": "tsx scripts/fill-sanity-smoke.mjs",
+    "smoke:inventory-reconcile": "tsx scripts/inventory-reconcile-smoke.mjs",
+    "smoke:rules-reentry": "tsx scripts/rules-reentry-smoke.mjs",
+    "smoke:rules-cascade": "tsx scripts/rules-cascade-smoke.mjs",
+    "smoke:auto-gold": "tsx scripts/auto-gold-smoke.mjs",
+    "smoke:migrate-knobs": "tsx scripts/migrate-knobs-smoke.mjs",
+    "smoke:db": "tsx scripts/db-smoke.mjs",
+    "smoke:path": "tsx scripts/path-smoke.mjs",
+    "smoke:feed": "tsx scripts/feed-resilient-smoke.mjs",
+    "smoke:resolve-pool": "tsx scripts/resolve-pool-smoke.mjs",
+    "smoke:pool-consistency": "tsx scripts/pool-consistency-smoke.mjs",
+    "smoke:paper": "MODE=paper SESSION_MAX_MS=20000 POLL_INTERVAL_MS=4000 HEARTBEAT_MS=8000 USE_JUPITER_GATE=false MIN_LIQ_USD=1 MIN_QUOTE_SOL=0 LIQ_DROP_PCT=99 tsx src/index.ts",
+    "smoke:live-dry": "LIVE_DRY_RUN=true MODE=live SESSION_MAX_MS=15000 POLL_INTERVAL_MS=5000 tsx src/index.ts",
+    "smoke:ui": "tsx scripts/ui-smoke.mjs",
+    "smoke:ui-live-dry": "tsx scripts/ui-live-dry-smoke.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.98.0",
+    "bs58": "^5.0.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "sql.js": "^1.12.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.10.2",
+    "@types/sql.js": "^1.4.9",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

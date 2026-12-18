@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>micro-scalp-lab · UI local</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <main class="wrap">
+      <header class="head">
+        <h1>micro-scalp-lab</h1>
+        <p class="sub">
+          UI local (paper|live) · SQLite · motor TypeScript. Não é conselho
+          financeiro.
+        </p>
+        <p class="badge" id="statusBadge">parado</p>
+      </header>
+
+      <section class="warn" role="note">
+        <strong>Paper é o default.</strong> Live = dinheiro real — só com
+        carteira dedicada. <code>PRIVATE_KEY</code> / Helius ficam
+        <strong>só no .env</strong> do servidor (nunca neste formulário). Stop =
+        SIGINT sem flatten lossy.
+      </section>
+
+      <form id="configForm" class="form">
+        <fieldset>
+          <legend>Token / pool</legend>
+          <label
+            data-tip="Endereço do token (mint) que o bot compra/vende. Obrigatório."
+          >
+            MINT (obrigatório)
+            <span class="fieldNote">só o mint — o pool resolve sozinho</span>
+            <input
+              name="MINT"
+              autocomplete="off"
+              required
+              title="Mint Solana do token. Sem isso o bot não sabe o que negociar."
+            />
+          </label>
+          <label
+            data-tip="Pool do feed de preço. Vazio = escolhe o melhor par SOL sozinho."
+          >
+            POOL_ADDRESS (opcional)
+            <span class="fieldNote"
+              >vazio = melhor par SOL (pump/raydium · maior liq)</span
+            >
+            <input
+              name="POOL_ADDRESS"
+              id="poolAddressInput"
+              autocomplete="off"
+              placeholder="auto — ou cole override"
+              title="Deixe vazio para auto. Se colar, tem que ser pool do mesmo mint (Save/Start rejeitam outro token)."
+            />
+          </label>
+          <p class="hint" id="poolResolveHint">
+            No Start, pool vazio → melhor par SOL do mint. Trocar o MINT limpa o
+            POOL. Save/Start rejeitam pool de outro token; BD stale é limpo no
+            load (0.9.22).
+          </p>
+          <div class="row poolResolveRow">
+            <button
+              type="button"
+              id="btnResolvePool"
+              class="ghost"
+              title="Consulta Dex/Gecko e preenche o melhor pool SOL deste mint agora"
+            >
+              Resolver pool agora
+            </button>
+            <span class="msg" id="poolResolveMsg"></span>
+          </div>
+        </fieldset>
+
+        <fieldset class="strategyBox">
+          <legend>Estratégia</legend>
+          <label
+            data-tip="Grade = DCA por fatias com SELL_%. Auto = compra/venda pelo custo da operação."
+          >
+            STRATEGY
+            <select
+              name="STRATEGY"
+              id="strategySelect"
+              title="grid = grade manual/DCA. auto = modo Automático (custoOp / sell-all com lucro)."
+            >
+              <option value="grid" selected>Grade (manual / DCA)</option>
+              <option value="auto">Automático (custo da operação)</option>
+            </select>
+          </label>
+          <p class="hint" id="strategyHint">
+            Grade = fatias SELL_%. Auto = queda % vs última compra; vende se
+            SOL saída &gt; custo da op.
+          </p>
+        </fieldset>
+
+        <fieldset id="autoFields" hidden>
+          <legend>Automático — SOL por compra / % queda / teto</legend>
+          <label
+            data-tip="Quanto SOL gastar na 1ª compra e piso do sorteio de rebuy. Ex.: 0,01."
+          >
+            AUTO_BUY_SOL_MIN — SOL por compra (mín / 1ª)
+            <span class="fieldNote">lote da compra inicial</span>
+            <input
+              name="AUTO_BUY_SOL_MIN"
+              type="number"
+              step="0.0001"
+              min="0.0001"
+              title="SOL da compra inicial (L1) e mínimo do range de rebuy. Default tipicamente 0,01."
+            />
+          </label>
+          <label
+            data-tip="Teto do sorteio de SOL em cada recompra. Deve ser ≥ AUTO_BUY_SOL_MIN."
+          >
+            AUTO_BUY_SOL_MAX — SOL por compra (máx)
+            <span class="fieldNote">teto do sorteio por rebuy</span>
+            <input
+              name="AUTO_BUY_SOL_MAX"
+              type="number"
+              step="0.0001"
+              min="0.0001"
+              title="Máximo de SOL por rebuy (sorteio entre MIN e MAX). Ex.: 0,013."
+            />
+          </label>
+          <label
+            data-tip="Queda mínima % do fill da última compra para liberar rebuy (fill→fill)."
+          >
+            AUTO_DROP_PCT_MIN — % queda (mín)
+            <span class="fieldNote">desde fill da última compra</span>
+            <input
+              name="AUTO_DROP_PCT_MIN"
+              type="number"
+              step="0.1"
+              min="0.1"
+              title="Piso do range de queda % (vs fill da última compra, não mid). Ex.: 3 = −3%."
+            />
+          </label>
+          <label
+            data-tip="Queda máxima % do range; o bot sorteia um alvo entre MIN e MAX."
+          >
+            AUTO_DROP_PCT_MAX — % queda (máx)
+            <span class="fieldNote">alvo sorteado no range</span>
+            <input
+              name="AUTO_DROP_PCT_MAX"
+              type="number"
+              step="0.1"
+              min="0.1"
+              title="Teto do range de queda % fill→fill. Ex.: 8 = até −8%."
+            />
+          </label>
+          <label
+            data-tip="Soma máxima de SOL gasto nesta operação (compras+fees). Para de comprar ao atingir."
+          >
+            AUTO_MAX_SOL — Máx. SOL nesta operação
+            <span class="fieldNote">soma compras+fees; default 0,05</span>
+            <input
+              name="AUTO_MAX_SOL"
+              type="number"
+              step="0.001"
+              min="0.0001"
+              title="Teto de custo da operação em SOL. Default 0,05. Ao chegar, só vende / HOLD."
+            />
+          </label>
+          <label
+            data-tip="Espera mínima (ms) entre uma compra Auto e a próxima. Anti-spam."
+          >
+            AUTO_REBUY_COOLDOWN_MS
+            <input
+              name="AUTO_REBUY_COOLDOWN_MS"
+              type="number"
+              step="500"
+              min="0"
+              title="Cooldownoldown em milissegundos entre compras Auto. Ex.: 8000 = 8s."
+            />
+          </label>
+          <label
+            data-tip="SOL que o bot não gasta em compra — reserva para fees de rede."
+          >
+            AUTO_SOL_RESERVE
+            <span class="fieldNote">SOL reservado p/ fees</span>
+            <input
+              name="AUTO_SOL_RESERVE"
+              type="number"
+              step="0.0001"
+              min="0"
+              title="Reserva de SOL na carteira (não usada em buy). Default 0,005."
+            />
+          </label>
+          <label
+            data-tip="Saldo SOL simulado no paper. Só caixa de teste — não é âncora de lucro."
+          >
+            AUTO_PAPER_SOL_START
+            <span class="fieldNote">caixa paper (não é âncora de lucro)</span>
+            <input
+              name="AUTO_PAPER_SOL_START"
+              type="number"
+              step="0.001"
+              min="0.01"
+              title="Caixa inicial em paper (SOL simulado). Lucro Auto usa custoOp, não este saldo."
+            />
+          </label>
+          <label
+            data-tip="Lucro mínimo líquido em SOL para liberar sell-all. 0 = usa piso Auto (~1% do custo)."
+          >
+            MIN_PROFIT_SOL — Lucro mínimo p/ venda do total (SOL)
+            <span class="fieldNote"
+              >net = quote − custo − feeBuf ≥ este; 0 = piso Auto 1% do
+              custo</span
+            >
+            <input
+              name="MIN_PROFIT_SOL"
+              type="number"
+              step="0.0001"
+              min="0"
+              data-auto-min-profit="1"
+              title="Lucro mínimo líquido em SOL para sell-all Auto. 0 = piso automático (~1% do custoOp)."
+            />
+          </label>
+          <label
+            data-tip="Lucro mínimo líquido em USD (além do SOL). 0 = não exige USD."
+          >
+            MIN_PROFIT_USD — Lucro mínimo p/ venda do total (USD)
+            <span class="fieldNote">0 = desliga checagem USD</span>
+            <input
+              name="MIN_PROFIT_USD"
+              type="number"
+              step="0.01"
+              min="0"
+              data-auto-min-profit="1"
+              title="Lucro mínimo em USD para sell-all. 0 = ignora checagem USD."
+            />
+          </label>
+          <label
+            data-tip="true = após 1 sell lucrativo encerra a sessão. false = pode reentrar depois."
+          >
+            AUTO_SINGLE_ROUND — Rodada única
+            <span class="fieldNote"
+              >ON = 1 lucro (sell-all OK) encerra sessão; OFF = FLAT +
+              reentrada</span
+            >
+            <select
+              name="AUTO_SINGLE_ROUND"
+              title="true = 1 LUCRO OP OK e fim da sessão. false = FLAT e espera queda para reentrar."
+            >
+              <option value="false" selected>false (reentrada)</option>
+              <option value="true">true (1 lucro → fim)</option>
+            </select>
+          </label>
+          <label
+            data-tip="false = se nasceu com saldo ATA, só vende com lucro (sem rebuy). true = libera recompras."
+          >
+            AUTO_ALLOW_REBUYS — Permitir recompras
+            <span class="fieldNote"
+              >OFF = start com saldo ATA → só vende com lucro; ON =
+              libera cascata de rebuys</span
+            >
+            <select
+              name="AUTO_ALLOW_REBUYS"
+              title="false = sell-only após seed de saldo. true = permite rebuys mesmo com seed."
+            >
+              <option value="false" selected>false (sell-only c/ saldo)</option>
+              <option value="true">true (Permitir recompras)</option>
+            </select>
+          </label>
+          <label
+            data-tip="SOL que você realmente gastou na bag (compra manual). Libera sell se o seed estiver incerto."
+          >
+            SEED_COST_SOL — Custo SOL confirmado (manual)
+            <span class="fieldNote"
+              >Piso do custoOp no seed/manual. Se seed incerto, sell fica
+              HOLD até este &gt;0 (ou ACCEPT). Reinicie a sessão após
+              Save.</span
+            >
+            <input
+              name="SEED_COST_SOL"
+              type="number"
+              step="0.0001"
+              min="0"
+              title="Piso confirmado do custo em SOL. 0 = não força. Use quando o bot bloquear sell por custo incerto."
+            />
+          </label>
+          <label
+            data-tip="true = aceita o custo estimado (conservador). Prefira informar SEED_COST_SOL."
+          >
+            SEED_ACCEPT_ESTIMATE — Aceitar custo estimado
+            <span class="fieldNote"
+              >OFF (default) = HOLD se cobertura tok+ incompleta / só mid;
+              ON = libera sell com estimativa. Prefira SEED_COST_SOL.</span
+            >
+            <select
+              name="SEED_ACCEPT_ESTIMATE"
+              title="false = HOLD até confirmar custo. true = aceita estimativa (max txs/mid×pad quando incerto)."
+            >
+              <option value="false" selected>
+                false (seguro — HOLD se incerto)
+              </option>
+              <option value="true">true (aceitar estimado)</option>
+            </select>
+          </label>
+          <label
+            data-tip="Multiplicador ≥1 sobre o mid quando o custo usa fallback de preço. Default 1,25."
+          >
+            SEED_MID_PAD — Pad do mid no piso de custo
+            <span class="fieldNote">Default 1.25 (≥1). Nunca usa mid cru.</span>
+            <input
+              name="SEED_MID_PAD"
+              type="number"
+              step="0.05"
+              min="1"
+              title="Pad do mid no seed incompleto. Com cobertura 100% o bot usa as txs (não este pad)."
+            />
+          </label>
+        </fieldset>
+
+        <fieldset id="gridFields">
+          <legend>Grade DCA</legend>
+          <label data-tip="Valor em USD da 1ª compra (fatia 1) ao iniciar a grade.">
+            INITIAL_BUY_USD
+            <input
+              name="INITIAL_BUY_USD"
+              type="number"
+              step="0.01"
+              min="0.01"
+              title="USD da compra inicial da grade. Ex.: 1,5."
+            />
+          </label>
+          <label
+            data-tip="Queda % desde a última compra para disparar a 1ª recompra (fatia 2)."
+          >
+            REBUY_1_DROP_PCT
+            <input
+              name="REBUY_1_DROP_PCT"
+              type="number"
+              step="0.1"
+              min="0.1"
+              title="Queda % vs fill da última compra para REBUY_1. Ex.: 4 = −4%."
+            />
+          </label>
+          <label data-tip="USD da 1ª recompra (fatia 2).">
+            REBUY_1_USD
+            <input
+              name="REBUY_1_USD"
+              type="number"
+              step="0.01"
+              min="0.01"
+              title="Notional USD da recompra nível 1."
+            />
+          </label>
+          <label
+            data-tip="Queda % desde a última compra para a 2ª recompra (fatia 3)."
+          >
+            REBUY_2_DROP_PCT
+            <input
+              name="REBUY_2_DROP_PCT"
+              type="number"
+              step="0.1"
+              min="0.1"
+              title="Queda % vs fill da última compra para REBUY_2. Ex.: 6."
+            />
+          </label>
+          <label data-tip="USD da 2ª recompra (fatia 3).">
+            REBUY_2_USD
+            <input
+              name="REBUY_2_USD"
+              type="number"
+              step="0.01"
+              min="0.01"
+              title="Notional USD da recompra nível 2."
+            />
+          </label>
+          <label
+            data-tip="Alta % desde o fill da fatia 1 para vender só essa fatia (LIFO)."
+          >
+            SELL_1_RISE_PCT
+            <input
+              name="SELL_1_RISE_PCT"
+              type="number"
+              step="0.1"
+              min="0.1"
+              title="Sobe X% desde o fill da fatia 1 → vende a fatia 1. Safety floor tipicamente ≥8."
+            />
+          </label>
+          <label data-tip="Alta % desde o fill da fatia 2 para vender essa fatia.">
+            SELL_2_RISE_PCT
+            <input
+              name="SELL_2_RISE_PCT"
+              type="number"
+              step="0.1"
+              min="0.1"
+              title="Sobe X% desde o fill da fatia 2 → vende a fatia 2."
+            />
+          </label>
+          <label data-tip="Alta % desde o fill da fatia 3 para vender essa fatia.">
+            SELL_3_RISE_PCT
+            <input
+              name="SELL_3_RISE_PCT"
+              type="number"
+              step="0.1"
+              min="0.1"
+              title="Sobe X% desde o fill da fatia 3 → vende a fatia 3."
+            />
+          </label>
+          <label
+            data-tip="Após vender tudo (flat): queda % desde a última venda para abrir nova L1."
+          >
+            REENTRY_DROP_PCT
+            <input
+              name="REENTRY_DROP_PCT"
+              type="number"
+              step="0.1"
+              min="0"
+              title="Pós-flat: espera −X% vs fill da última venda antes de comprar de novo. Ex.: 4."
+            />
+          </label>
+          <label
+            data-tip="Espera (ms) entre rebuys da grade — evita cascata no dump."
+          >
+            REBUY_COOLDOWN_MS
+            <input
+              name="REBUY_COOLDOWN_MS"
+              type="number"
+              step="1000"
+              min="0"
+              title="Cooldownoldown entre rebuys da grade em ms. Ex.: 15000."
+            />
+          </label>
+          <label
+            data-tip="Máximo de recompras num dump até vender ou recuperar. 1 = recomendado."
+          >
+            MAX_REBUYS_PER_DUMP
+            <input
+              name="MAX_REBUYS_PER_DUMP"
+              type="number"
+              step="1"
+              min="0"
+              title="Limite de rebuys por dump. 1 reduz average-down agressivo."
+            />
+          </label>
+          <label
+            data-tip="Se o mid sobe X% desde o fill, zera o contador de dump (libera novas rebuys)."
+          >
+            DUMP_RECOVERY_PCT
+            <input
+              name="DUMP_RECOVERY_PCT"
+              type="number"
+              step="0.1"
+              min="0"
+              title="Recovery: mid +X% desde fill zera anti-cascata. Ex.: 2."
+            />
+          </label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Sessão / risco</legend>
+          <label
+            data-tip="paper = simulação (default). live = dinheiro real (precisa .env com chave)."
+          >
+            MODE
+            <select
+              name="MODE"
+              id="modeSelect"
+              title="paper = sem gastar SOL. live = Jupiter + carteira real (confirmar no Start)."
+            >
+              <option value="paper" selected>paper (default)</option>
+              <option value="live">live (dinheiro real)</option>
+            </select>
+          </label>
+          <label data-tip="Duração máxima da sessão em milissegundos. Ex.: 3600000 = 1h.">
+            SESSION_MAX_MS
+            <input
+              name="SESSION_MAX_MS"
+              type="number"
+              step="1000"
+              min="5000"
+              title="Hard stop da sessão em ms (teto absoluto 60 min no motor)."
+            />
+          </label>
+          <label data-tip="Intervalo entre leituras de preço / ticks do bot.">
+            POLL_INTERVAL_MS
+            <input
+              name="POLL_INTERVAL_MS"
+              type="number"
+              step="100"
+              min="500"
+              title="Poll do feed em ms. Ex.: 2000 = a cada 2s."
+            />
+          </label>
+          <label data-tip="Menor notional USD aceito por ordem (piso).">
+            TRADE_USD_MIN
+            <span class="fieldNote">piso USD por ordem</span>
+            <input
+              name="TRADE_USD_MIN"
+              type="number"
+              step="0.01"
+              min="0.01"
+              title="Piso USD por ordem. Ordens abaixo disso não sobem."
+            />
+          </label>
+          <label
+            data-tip="Teto USD por ordem em live/Auto. Default 2 (seguro). Suba se quiser lotes maiores."
+          >
+            TRADE_USD_MAX — Teto USD por ordem (live/Auto)
+            <span class="fieldNote"
+              >default $2 (seguro); suba p/ lotes Auto maiores (ex. 4 ≈ 0.04 SOL)</span
+            >
+            <input
+              name="TRADE_USD_MAX"
+              type="number"
+              step="0.01"
+              min="0.01"
+              title="Teto hard USD por ordem. Default 2. Ex.: 4 libera AUTO_BUY ~0,04 SOL."
+            />
+          </label>
+          <label
+            data-tip="Liquidez USD mínima do pool. Abaixo disso: kill da sessão."
+          >
+            MIN_LIQ_USD
+            <input
+              name="MIN_LIQ_USD"
+              type="number"
+              step="1"
+              title="Liquidez mínima em USD. Kill se o pool ficar abaixo. Default 8000."
+            />
+          </label>
+          <label
+            data-tip="Reserva SOL (lado quote) mínima do pool. Não é USD. Kill reason: min_quote_sol."
+          >
+            KILL_MIN_QUOTE_SOL — Mín. SOL no lado quote
+            <span class="fieldNote"
+              >lado SOL do pool (não USD); kill se quote SOL &lt; este</span
+            >
+            <input
+              name="KILL_MIN_QUOTE_SOL"
+              type="number"
+              step="1"
+              min="0"
+              title="Mínimo de SOL na reserva quote do pool (não liquidez USD). Default 30. Kill: min_quote_sol."
+            />
+          </label>
+          <label
+            data-tip="Queda % de liquidez em janela curta que dispara kill (ex.: 25 = −25%)."
+          >
+            LIQ_DROP_PCT
+            <input
+              name="LIQ_DROP_PCT"
+              type="number"
+              step="0.1"
+              title="Kill se liquidez cair X% rápido. Ex.: 25."
+            />
+          </label>
+          <label
+            data-tip="Drawdown máximo em USD da sessão. Acima disso: kill."
+          >
+            MAX_DRAWDOWN_USD
+            <input
+              name="MAX_DRAWDOWN_USD"
+              type="number"
+              step="0.1"
+              title="Perda acumulada máxima em USD antes do kill. Ex.: 5."
+            />
+          </label>
+          <label
+            data-tip="Se o RPC ficar sem OK por mais que isto (ms), trata como stale (com bag: soft-pause)."
+          >
+            RPC_STALE_MS
+            <input
+              name="RPC_STALE_MS"
+              type="number"
+              step="1000"
+              min="5000"
+              title="Timeout RPC em ms. Default 60000. Com inventário, soft-pause (não flatten)."
+            />
+          </label>
+          <label
+            data-tip="false = kill só para o bot. true = tenta vender tudo no kill (lossy)."
+          >
+            KILL_FLATTEN
+            <select
+              name="KILL_FLATTEN"
+              title="false = só para (recomendado). true = flatten lossy no kill."
+            >
+              <option value="false">false (só para)</option>
+              <option value="true">true (flatten lossy)</option>
+            </select>
+          </label>
+          <label
+            data-tip="true = usa quote Jupiter no gate de venda. false = só modelo/mid (menos seguro em live)."
+          >
+            USE_JUPITER_GATE
+            <select
+              name="USE_JUPITER_GATE"
+              title="true = gate de sell consulta Jupiter. false = desliga (paper/smoke)."
+            >
+              <option value="true">true</option>
+              <option value="false">false</option>
+            </select>
+          </label>
+          <label
+            data-tip="true = só vende fatia/total se quote cobrir custo + buffers (breakeven)."
+          >
+            USE_SELL_BREAKEVEN_GATE
+            <select
+              name="USE_SELL_BREAKEVEN_GATE"
+              title="true = não vende no prejuízo (gate). false = ignora breakeven (perigoso)."
+            >
+              <option value="true">true</option>
+              <option value="false">false</option>
+            </select>
+          </label>
+          <label
+            data-tip="Na grade: lucro mín. por fatia. No Auto o painel Automático manda no sell-all."
+          >
+            MIN_PROFIT_SOL
+            <span class="fieldNote"
+              >grade: lucro mín. fatia; Auto: painel acima</span
+            >
+            <input
+              name="MIN_PROFIT_SOL"
+              type="number"
+              step="0.0001"
+              min="0"
+              data-session-min-profit="1"
+              title="Lucro mínimo em SOL (grade por fatia / também lido no Auto)."
+            />
+          </label>
+          <label data-tip="Lucro mínimo em USD (0 = desliga).">
+            MIN_PROFIT_USD
+            <input
+              name="MIN_PROFIT_USD"
+              type="number"
+              step="0.01"
+              min="0"
+              data-session-min-profit="1"
+              title="Lucro mínimo em USD. 0 = não exige."
+            />
+          </label>
+          <label
+            data-tip="Preço do SOL em USD para converter lotes SOL↔USD. Atualize se o mercado mudou muito."
+          >
+            SOL_PRICE_USD
+            <input
+              name="SOL_PRICE_USD"
+              type="number"
+              step="0.01"
+              title="Cotação SOL/USD usada em sizing e checagens USD. Ex.: 150."
+            />
+          </label>
+        </fieldset>
+
+        <div class="actions">
+          <button
+            type="submit"
+            id="btnSave"
+            title="Grava knobs no SQLite (vira env da próxima sessão)"
+          >
+            Salvar config
+          </button>
+          <button
+            type="button"
+            id="btnResetSafety"
+            title="SELL≥8%, MIN_LIQ≥8000, anti-cascata, KILL_FLATTEN=false — não apaga mint/pool"
+          >
+            Reset safety defaults
+          </button>
+          <button
+            type="button"
+            id="btnAuto"
+            title="Define STRATEGY=auto e destaca campos Automático"
+          >
+            Automático
+          </button>
+          <button
+            type="button"
+            id="btnStart"
+            class="primary"
+            title="Inicia sessão paper/live com a config salva"
+          >
+            Start
+          </button>
+          <button
+            type="button"
+            id="btnStop"
+            title="Para a sessão (SIGINT; sem flatten lossy por padrão)"
+          >
+            Stop
+          </button>
+        </div>
+        <p class="msg" id="formMsg" aria-live="polite"></p>
+        <p class="envHint" id="liveEnvHint"></p>
+      </form>
+
+      <section class="panel panelCollapsible">
+        <details>
+          <summary><span class="panelTitle">Sessão</span></summary>
+          <pre id="sessionInfo">carregando…</pre>
+        </details>
+      </section>
+
+      <section class="panel">
+        <h2>Fatias abertas</h2>
+        <pre id="slicesBox">—</pre>
+      </section>
+
+      <section class="panel panelCollapsible">
+        <details>
+          <summary><span class="panelTitle">Trades (SQLite)</span></summary>
+          <pre id="tradesBox">—</pre>
+        </details>
+      </section>
+
+      <section class="panel">
+        <div class="panelHead">
+          <h2>Logs</h2>
+          <div class="panelActions">
+            <button
+              type="button"
+              id="btnCopyLastSession"
+              class="small"
+              title="Copia o log da última sessão para a área de transferência"
+            >
+              Copiar log da última sessão
+            </button>
+            <button
+              type="button"
+              id="btnCopyLogs"
+              class="small"
+              title="Copia o console (logsBox) atual"
+            >
+              Copiar console
+            </button>
+          </div>
+        </div>
+        <pre id="logsBox" class="logs">—</pre>
+        <p class="msg" id="logsCopyMsg" aria-live="polite"></p>
+      </section>
+    </main>
+
+    <dialog id="liveConfirm" class="liveDialog">
+      <form method="dialog" id="liveConfirmForm">
+        <h2>Confirmar MODE=live</h2>
+        <p>
+          Live = <strong>dinheiro real</strong>. Use só carteira dedicada com
+          pouco SOL. Você pode zerar a carteira. Não é conselho financeiro.
+        </p>
+        <p>
+          A chave (<code>PRIVATE_KEY</code>) e <code>HELIUS_RPC_URL</code> vêm
+          do <code>.env</code> do servidor — não deste formulário.
+        </p>
+        <label
+          class="check"
+          data-tip="Obrigatório marcar para habilitar Start live"
+          title="Confirma que entendeu o risco de live"
+        >
+          <input type="checkbox" id="liveAck" />
+          Entendo: dinheiro real / carteira dedicada
+        </label>
+        <div class="actions">
+          <button type="submit" value="cancel" title="Cancela o start live">
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            value="ok"
+            id="btnLiveConfirm"
+            class="danger"
+            disabled
+            title="Só libera após marcar o checkbox de confirmação"
+          >
+            Start live
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

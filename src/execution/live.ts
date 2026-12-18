@@ -1,0 +1,1079 @@
+/**
+ * Execução live (ou dry-run): quote → /swap/v1/swap → assinar → Helius.
+ * Produz um PaperFill-compatível para o ledger + tokensRaw / signature.
+ *
+ * Após send: confirma via getSignatureStatuses/getTransaction.
+ * Se expire/ambíguo: checa saldo do mint antes de declarar falha.
+ * Retry: rebuild Jupiter quote+swap fresco (N vezes, backoff curto).
+ */
+
+import { randomUUID } from "node:crypto";
+import { appConfig } from "../config.js";
+import type { PaperFill, Side } from "../types.js";
+import {
+  buildJupiterSwap,
+  fetchJupiterQuoteFull,
+} from "./jupiter-build.js";
+import {
+  cappedJitoTipLamports,
+  confirmSignatureStatus,
+  getMintBalanceRaw,
+  heliusConnection,
+  sendWithTip,
+} from "./sender.js";
+import {
+  annotateJupiterError,
+  classifyLiveError,
+  isDefinitiveQuoteOrAmountError,
+  isJupiterInsufficientFunds,
+  isJupiterNonRetryable,
+  isJupiterSlippage,
+  liveErrorClassLabel,
+  priorityFeeMultiplier,
+  suggestedSwapBackoffMs,
+  type LiveErrorClass,
+} from "./jupiter-errors.js";
+import {
+  hasPrivateKeyConfigured,
+  loadKeypairFromEnv,
+  publicKeyBase58,
+} from "../wallet.js";
+
+/**
+ * Gate opcional após quote fresco e antes de build/send (cada attempt).
+ * Auto sell-all: revalida custo+margem; se falhar → abort sem re-send.
+ */
+export type LivePreSendGate = (info: {
+  attempt: number;
+  side: Side;
+  inAmount: string;
+  outAmount: string;
+  priceImpactPct: number;
+}) => { ok: true } | { ok: false; detail: string };
+
+export interface LiveExecResult {
+  ok: boolean;
+  error?: string;
+  fill?: PaperFill;
+  dryRun?: boolean;
+  signature?: string;
+  publicKey?: string;
+  routeLabel?: string;
+  priceImpactPct?: number;
+  /** Retries esgotados e falha real (token ainda presente no sell, etc.). */
+  terminalFailure?: boolean;
+  /** Sucesso inferido pelo saldo (sig ambígua mas mint sumiu / apareceu). */
+  inferredFromBalance?: boolean;
+  /**
+   * Sell live: saldo on-chain do mint = 0 — inventário fantasma;
+   * caller deve descartar a fatia (não devolver / não retry).
+   */
+  ghostInventory?: boolean;
+  /**
+   * Quote fresco não passou no preSendGate (margem/custo) —
+   * hold/abort sem re-send; não é falha terminal de execução.
+   */
+  abortedGate?: boolean;
+  /** Tentativas usadas (1 = primeira). */
+  attempts?: number;
+  /** Amount raw efetivamente cotado (após clamp ao saldo). */
+  effectiveTokensRaw?: string;
+  /** Classe de erro p/ recovery distinta no caller (L1 cooldown / circuit). */
+  errorClass?: LiveErrorClass;
+}
+
+function decimals(): number {
+  return Number(process.env.TOKEN_DECIMALS ?? 6);
+}
+
+function solPriceUsd(): number {
+  const n = Number(process.env.SOL_PRICE_USD ?? 150);
+  return Number.isFinite(n) && n > 0 ? n : 150;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** Cap de priority fee no retry (free RPC — não explode fee). */
+function cappedPriorityFeeLamports(mult: number): number {
+  const base = Math.max(0, Math.floor(appConfig.priorityFeeMaxLamports));
+  const cap = Math.max(
+    base,
+    Math.floor(appConfig.livePriorityFeeCapLamports)
+  );
+  return Math.min(cap, Math.floor(base * Math.max(1, mult)));
+}
+
+/**
+ * Após confirm ambígua: poll sig + saldo mint antes de declarar falha.
+ * Buy: tokens ↑ → OK (parcial = delta real). Sell: tokens ↓/0 → OK.
+ */
+async function resolveAmbiguousByChain(opts: {
+  side: Side;
+  userPublicKey: string;
+  balBefore: bigint | null;
+  signature?: string;
+  lastValidBlockHeight?: number;
+  probes?: number;
+}): Promise<{
+  resolved: "bought" | "sold" | "unchanged" | "unknown";
+  balAfter: bigint | null;
+  sigConfirmed: boolean;
+  detail: string;
+}> {
+  const probes = Math.max(2, opts.probes ?? 4);
+  const conn = heliusConnection();
+  let balAfter: bigint | null = null;
+  let sigConfirmed = false;
+  let lastDetail = "sem probe";
+
+  for (let i = 0; i < probes; i++) {
+    if (i > 0) await sleep(500 + i * 200);
+
+    if (opts.signature) {
+      try {
+        const outcome = await confirmSignatureStatus(conn, opts.signature, {
+          lastValidBlockHeight: opts.lastValidBlockHeight,
+          timeoutMs: 2_500,
+          pollMs: 400,
+        });
+        if (outcome.status === "confirmed") {
+          sigConfirmed = true;
+          lastDetail = "sig confirmed";
+        } else if (outcome.status === "failed") {
+          lastDetail = `sig failed: ${annotateJupiterError(outcome.err)}`;
+        } else {
+          lastDetail = `sig ${outcome.detail}`;
+        }
+      } catch (err) {
+        lastDetail = `sig probe: ${String(err)}`;
+      }
+    }
+
+    try {
+      balAfter = await getMintBalanceRaw(
+        conn,
+        opts.userPublicKey,
+        appConfig.mint
+      );
+    } catch (err) {
+      lastDetail = `bal probe: ${String(err)}`;
+      continue;
+    }
+
+    if (opts.side === "buy") {
+      if (opts.balBefore !== null && balAfter > opts.balBefore) {
+        return {
+          resolved: "bought",
+          balAfter,
+          sigConfirmed,
+          detail: `mint ↑ ${opts.balBefore}→${balAfter} (${lastDetail})`,
+        };
+      }
+      // balBefore desconhecido: sig OK + saldo >0 → assume landed (seed/partial)
+      if (opts.balBefore === null && sigConfirmed && balAfter > 0n) {
+        return {
+          resolved: "bought",
+          balAfter,
+          sigConfirmed,
+          detail: `sig OK + mint=${balAfter} (balBefore unknown) (${lastDetail})`,
+        };
+      }
+    } else {
+      const sold =
+        balAfter === 0n ||
+        (opts.balBefore !== null && balAfter < opts.balBefore / 2n) ||
+        (opts.balBefore !== null && balAfter < opts.balBefore);
+      if (sold) {
+        return {
+          resolved: "sold",
+          balAfter,
+          sigConfirmed,
+          detail: `mint ↓ ${opts.balBefore ?? "?"}→${balAfter} (${lastDetail})`,
+        };
+      }
+    }
+  }
+
+  if (balAfter === null) {
+    return {
+      resolved: "unknown",
+      balAfter,
+      sigConfirmed,
+      detail: lastDetail,
+    };
+  }
+  return {
+    resolved: "unchanged",
+    balAfter,
+    sigConfirmed,
+    detail: `mint=${balAfter} before=${opts.balBefore ?? "?"} (${lastDetail})`,
+  };
+}
+
+function buildFill(opts: {
+  side: Side;
+  midUsd: number;
+  notionalUsd: number;
+  tokensRaw?: string;
+  reason: string;
+  quoteIn: string;
+  quoteOut: string;
+  signature?: string;
+  dryRun: boolean;
+}): PaperFill {
+  const feePct = appConfig.venueFeePct / 100;
+
+  if (opts.side === "buy") {
+    const outRaw = BigInt(opts.quoteOut);
+    const tokens = Number(outRaw) / 10 ** decimals();
+    const fillUsd =
+      tokens > 0 ? opts.notionalUsd / tokens : opts.midUsd;
+    const feeUsd = opts.notionalUsd * feePct;
+    const inLamports = Number(opts.quoteIn);
+    const costSol =
+      Number.isFinite(inLamports) && inLamports > 0
+        ? inLamports / 10 ** appConfig.solDecimals
+        : opts.notionalUsd / solPriceUsd();
+    return {
+      id: randomUUID(),
+      ts: Date.now(),
+      side: "buy",
+      midUsd: opts.midUsd,
+      fillUsd,
+      notionalUsd: opts.notionalUsd,
+      feePct,
+      feeUsd,
+      slipPct: 0,
+      tokens,
+      tokensRaw: opts.quoteOut,
+      costSol,
+      reason: opts.reason,
+      signature: opts.signature,
+      mode: opts.dryRun ? "shadow" : "live",
+    };
+  }
+
+  const inRaw = BigInt(opts.tokensRaw ?? opts.quoteIn);
+  const tokens = Number(inRaw) / 10 ** decimals();
+  const outLamports = Number(opts.quoteOut);
+  const outSol = outLamports / 10 ** appConfig.solDecimals;
+  const notional = outSol * solPriceUsd();
+  const fillUsd = tokens > 0 ? notional / tokens : opts.midUsd;
+  const feeUsd = notional * feePct;
+  return {
+    id: randomUUID(),
+    ts: Date.now(),
+    side: "sell",
+    midUsd: opts.midUsd,
+    fillUsd,
+    notionalUsd: notional,
+    feePct,
+    feeUsd,
+    slipPct: 0,
+    tokens,
+    tokensRaw: inRaw.toString(),
+    costSol: outSol,
+    reason: opts.reason,
+    signature: opts.signature,
+    mode: opts.dryRun ? "shadow" : "live",
+  };
+}
+
+/**
+ * Executa (ou dry-run) um swap live.
+ * Buy: SOL → mint no notional TRADE_USD.
+ * Sell: mint (tokensRaw) → SOL.
+ *
+ * Live real: até LIVE_SWAP_RETRIES tentativas com quote+swap fresco.
+ * Em confirmação ambígua (expire), consulta saldo do mint:
+ *   sell + saldo ≈ 0 → venda OK; sell + saldo ainda lá → retry/falha;
+ *   buy  + saldo aumentou → compra OK.
+ */
+export async function executeLiveSwap(opts: {
+  side: Side;
+  midUsd: number;
+  notionalUsd: number;
+  tokensRaw?: string;
+  reason: string;
+  /**
+   * Sell: raw reservado às OUTRAS fatias — não vender tokens delas no clamp.
+   * Sem isso, wanted > bal com multi-fatia podia zerar o mint e órfão o resto.
+   */
+  reserveTokensRaw?: string | bigint;
+  /**
+   * Após cada quote fresco (attempt 1..N), antes de build/send.
+   * Se `{ ok:false }` → aborta sem enviar (não reusa tx/quote antigo).
+   */
+  preSendGate?: LivePreSendGate;
+}): Promise<LiveExecResult> {
+  const dryRun =
+    appConfig.liveDryRun ||
+    (appConfig.mode === "live" && !hasPrivateKeyConfigured());
+
+  let userPublicKey: string;
+  if (dryRun && !hasPrivateKeyConfigured()) {
+    // Pubkey ed25519 válido só para montar o build (Jupiter exige taker).
+    // Sem assinatura — dry-run nunca envia.
+    userPublicKey = "BuK6L1ULGYhKGBZFuA55D6G177h863D6o8bse7kQ9V4Q";
+  } else {
+    try {
+      userPublicKey = publicKeyBase58(loadKeypairFromEnv());
+    } catch (err) {
+      return { ok: false, error: String(err), dryRun, terminalFailure: true };
+    }
+  }
+
+  const maxAttempts = dryRun ? 1 : Math.max(1, appConfig.liveSwapRetries);
+  const backoffMs = Math.max(200, appConfig.liveRetryBackoffMs);
+
+  let balBefore: bigint | null = null;
+  if (!dryRun) {
+    try {
+      const conn = heliusConnection();
+      balBefore = await getMintBalanceRaw(conn, userPublicKey, appConfig.mint);
+    } catch {
+      balBefore = null;
+    }
+  }
+
+  /** Amount raw do sell após clamp ao saldo on-chain (evita Jupiter 6024). */
+  let sellAmountRaw = opts.tokensRaw;
+
+  let reserveRaw = 0n;
+  if (opts.reserveTokensRaw !== undefined && opts.reserveTokensRaw !== null) {
+    try {
+      const r = BigInt(opts.reserveTokensRaw);
+      if (r > 0n) reserveRaw = r;
+    } catch {
+      reserveRaw = 0n;
+    }
+  }
+
+  /** Cap de sell: min(wanted, bal, max(0, bal - reserve)). Nunca amount=0 se bal>0 e wanted>0. */
+  function clampSellToBalance(wanted: bigint, bal: bigint): bigint {
+    if (wanted <= 0n || bal <= 0n) return 0n;
+    let available = bal;
+    if (reserveRaw > 0n) {
+      // Reserva tokens das outras fatias; se inconsistente (reserve≥bal),
+      // ainda permite vender o que sobra p/ esta fatia e reconciliar depois.
+      const afterReserve = bal > reserveRaw ? bal - reserveRaw : 0n;
+      if (afterReserve > 0n) {
+        available = afterReserve;
+      }
+      // se afterReserve=0 mas bal>0 e wanted>bal era o bug antigo —
+      // aqui available fica bal só quando reserve engoliu tudo; caller reconcilia.
+      else if (wanted <= bal) {
+        available = wanted; // fatia cabe no bal; reserve claims estão inflados
+      } else {
+        available = bal; // inconsistência total — vende bal; reconcile orphans
+      }
+    }
+    return wanted <= available ? wanted : available;
+  }
+
+  // Preflight sell: saldo mint vs tokensRaw da fatia.
+  // 0x1788/6024 InsufficientFunds aborta cedo (~1k CU) se amount > saldo.
+  if (!dryRun && opts.side === "sell") {
+    if (balBefore === null) {
+      /* RPC falhou — segue e deixa quote/swap falhar com erro claro */
+    } else if (balBefore === 0n) {
+      return {
+        ok: false,
+        error:
+          "saldo mint=0 on-chain — fatia fantasma (não há token p/ vender; Jupiter 6024/0x1788 InsufficientFunds)",
+        dryRun: false,
+        publicKey: userPublicKey,
+        terminalFailure: true,
+        ghostInventory: true,
+        attempts: 0,
+      };
+    } else if (opts.tokensRaw) {
+      try {
+        const wanted = BigInt(opts.tokensRaw);
+        if (wanted <= 0n) {
+          return {
+            ok: false,
+            error: "sell amount=0 (tokensRaw inválido) — aborta sem retry",
+            dryRun: false,
+            publicKey: userPublicKey,
+            terminalFailure: true,
+            attempts: 0,
+          };
+        }
+        const capped = clampSellToBalance(wanted, balBefore);
+        if (capped <= 0n) {
+          return {
+            ok: false,
+            error:
+              "sell amount=0 após reserva de outras fatias — inventário inconsistente (reconciliação necessária)",
+            dryRun: false,
+            publicKey: userPublicKey,
+            terminalFailure: true,
+            attempts: 0,
+          };
+        }
+        if (capped !== wanted) {
+          console.log(
+            `[live] clamp sell tokensRaw ${wanted.toString()} → ${capped.toString()}` +
+              ` (bal=${balBefore.toString()} reserve=${reserveRaw.toString()}; evita 0x1788 + órfãos)`
+          );
+          sellAmountRaw = capped.toString();
+        }
+      } catch {
+        /* tokensRaw inválido — fetchJupiterQuoteFull rejeita */
+      }
+    }
+  }
+
+  let lastError = "sem tentativa";
+  let lastErrorClass: LiveErrorClass = "unknown";
+  let lastSig: string | undefined;
+  let lastLvbh: number | undefined;
+  let lastRoute: string | undefined;
+  let lastImpact: number | undefined;
+  let lastQuoteIn = "0";
+  let lastQuoteOut = "0";
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (attempt > 1) {
+      const waitMs = suggestedSwapBackoffMs(
+        lastErrorClass,
+        backoffMs,
+        attempt - 1
+      );
+      console.log(
+        `[live] retry ${attempt}/${maxAttempts} side=${opts.side}` +
+          ` class=${liveErrorClassLabel(lastErrorClass)} backoff=${waitMs}ms` +
+          (lastSig ? ` lastSig=${lastSig.slice(0, 8)}…` : "")
+      );
+      await sleep(waitMs);
+
+      // Anti double-buy / late land / manual mid-retry: checa ATA antes de re-send.
+      if (!dryRun) {
+        try {
+          const conn = heliusConnection();
+          const bal = await getMintBalanceRaw(
+            conn,
+            userPublicKey,
+            appConfig.mint
+          );
+
+          if (opts.side === "buy") {
+            const arrived =
+              (balBefore !== null && bal > balBefore) ||
+              (balBefore === null && lastSig != null && bal > 0n);
+            if (arrived) {
+              const delta =
+                balBefore !== null && bal > balBefore
+                  ? bal - balBefore
+                  : bal;
+              const outRaw =
+                delta > 0n
+                  ? delta.toString()
+                  : lastQuoteOut !== "0"
+                    ? lastQuoteOut
+                    : "0";
+              const fill = buildFill({
+                side: opts.side,
+                midUsd: opts.midUsd,
+                notionalUsd: opts.notionalUsd,
+                reason: opts.reason,
+                quoteIn: lastQuoteIn !== "0" ? lastQuoteIn : "0",
+                quoteOut: outRaw,
+                signature: lastSig,
+                dryRun: false,
+              });
+              console.log(
+                `[live] buy OK via saldo no retry (antes=${balBefore ?? "?"} depois=${bal}) — aborta re-send (anti double-buy)`
+              );
+              return {
+                ok: true,
+                fill,
+                dryRun: false,
+                signature: lastSig,
+                publicKey: userPublicKey,
+                routeLabel: lastRoute,
+                priceImpactPct: lastImpact,
+                inferredFromBalance: true,
+                attempts: attempt,
+              };
+            }
+          } else {
+            // sell — token sumiu entre tentativas?
+            if (bal === 0n) {
+              if (lastSig) {
+                const fill = buildFill({
+                  side: opts.side,
+                  midUsd: opts.midUsd,
+                  notionalUsd: opts.notionalUsd,
+                  tokensRaw: sellAmountRaw ?? opts.tokensRaw,
+                  reason: opts.reason,
+                  quoteIn:
+                    lastQuoteIn !== "0"
+                      ? lastQuoteIn
+                      : (sellAmountRaw ?? opts.tokensRaw ?? "0"),
+                  quoteOut: lastQuoteOut !== "0" ? lastQuoteOut : "0",
+                  signature: lastSig,
+                  dryRun: false,
+                });
+                console.log(
+                  `[live] sell OK via saldo (mint→0) no retry; sig=${lastSig}`
+                );
+                return {
+                  ok: true,
+                  fill,
+                  dryRun: false,
+                  signature: lastSig,
+                  publicKey: userPublicKey,
+                  routeLabel: lastRoute,
+                  priceImpactPct: lastImpact,
+                  inferredFromBalance: true,
+                  attempts: attempt,
+                  effectiveTokensRaw: sellAmountRaw,
+                };
+              }
+              return {
+                ok: false,
+                error:
+                  "saldo mint=0 on-chain no retry — fatia fantasma (Jupiter 6024/0x1788)",
+                dryRun: false,
+                publicKey: userPublicKey,
+                terminalFailure: true,
+                ghostInventory: true,
+                attempts: attempt,
+                errorClass: "amount",
+              };
+            }
+            balBefore = bal;
+            if (sellAmountRaw) {
+              const wanted = BigInt(sellAmountRaw);
+              const capped = clampSellToBalance(wanted, bal);
+              if (capped <= 0n) {
+                return {
+                  ok: false,
+                  error:
+                    "sell amount=0 no retry após clamp/reserva — aborta (sem queimar fee)",
+                  dryRun: false,
+                  publicKey: userPublicKey,
+                  terminalFailure: true,
+                  attempts: attempt,
+                  errorClass: "amount",
+                };
+              }
+              if (capped !== wanted) {
+                console.log(
+                  `[live] re-clamp sell ${wanted.toString()} → ${capped.toString()} no retry`
+                );
+                sellAmountRaw = capped.toString();
+              }
+            }
+          }
+        } catch {
+          /* ignore — segue re-quote */
+        }
+      }
+    }
+
+    const quote = await fetchJupiterQuoteFull({
+      side: opts.side,
+      mint: appConfig.mint,
+      notionalUsd: opts.notionalUsd,
+      solPriceUsd: solPriceUsd(),
+      tokenAmountRaw: opts.side === "sell" ? sellAmountRaw : opts.tokensRaw,
+    });
+    if (!quote.ok) {
+      lastError = `quote: ${quote.error}`;
+      lastErrorClass = classifyLiveError(quote.error ?? lastError);
+      // Quote fail (ex.: sem tokens no sell) — checa saldo se sell
+      if (!dryRun && opts.side === "sell" && balBefore !== null) {
+        try {
+          const conn = heliusConnection();
+          const bal = await getMintBalanceRaw(
+            conn,
+            userPublicKey,
+            appConfig.mint
+          );
+          if (bal === 0n || bal < balBefore / 2n) {
+            // Token sumiu sem quote — venda anterior provavelmente landou
+            const fill = buildFill({
+              side: opts.side,
+              midUsd: opts.midUsd,
+              notionalUsd: opts.notionalUsd,
+              tokensRaw: sellAmountRaw ?? opts.tokensRaw,
+              reason: opts.reason,
+              quoteIn:
+                lastQuoteIn !== "0"
+                  ? lastQuoteIn
+                  : (sellAmountRaw ?? opts.tokensRaw ?? "0"),
+              quoteOut: lastQuoteOut !== "0" ? lastQuoteOut : "0",
+              signature: lastSig,
+              dryRun: false,
+            });
+            console.log(
+              `[live] sell OK via saldo (mint→0) após quote fail; sig=${lastSig ?? "(n/a)"}`
+            );
+            return {
+              ok: true,
+              fill,
+              dryRun: false,
+              signature: lastSig,
+              publicKey: userPublicKey,
+              routeLabel: lastRoute,
+              priceImpactPct: lastImpact,
+              inferredFromBalance: true,
+              attempts: attempt,
+              effectiveTokensRaw: sellAmountRaw,
+            };
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      // Amount/raw inválido: não faz sentido retry (0 fee, mas atrasa e mascara bug).
+      if (
+        isDefinitiveQuoteOrAmountError(quote.error) ||
+        isJupiterNonRetryable(quote.error)
+      ) {
+        return {
+          ok: false,
+          error: lastError,
+          dryRun,
+          publicKey: userPublicKey,
+          terminalFailure: true,
+          attempts: attempt,
+          effectiveTokensRaw: sellAmountRaw,
+          errorClass: lastErrorClass,
+        };
+      }
+      continue;
+    }
+
+    lastQuoteIn = quote.inAmount;
+    lastQuoteOut = quote.outAmount;
+    lastRoute = quote.routeLabel;
+    lastImpact = quote.priceImpactPct;
+
+    if (quote.priceImpactPct > appConfig.maxImpactPct) {
+      lastError = `impact ${quote.priceImpactPct.toFixed(3)}% > max ${appConfig.maxImpactPct}%`;
+      lastErrorClass = "impact";
+      return {
+        ok: false,
+        error: lastError,
+        dryRun,
+        priceImpactPct: quote.priceImpactPct,
+        routeLabel: quote.routeLabel,
+        terminalFailure: true,
+        attempts: attempt,
+        errorClass: "impact",
+      };
+    }
+
+    // Quote fresco desta attempt — nunca reusar tx/quote antigo no retry.
+    // Auto: se margem não cobre custo → abort hold (sem re-send lossy).
+    if (opts.preSendGate) {
+      const gate = opts.preSendGate({
+        attempt,
+        side: opts.side,
+        inAmount: quote.inAmount,
+        outAmount: quote.outAmount,
+        priceImpactPct: quote.priceImpactPct,
+      });
+      if (!gate.ok) {
+        lastError = `gate margem: ${gate.detail}`;
+        lastErrorClass = "gate";
+        console.log(
+          `[live] abort pré-send attempt=${attempt}/${maxAttempts} side=${opts.side}: ${gate.detail}`
+        );
+        return {
+          ok: false,
+          error: lastError,
+          dryRun,
+          publicKey: userPublicKey,
+          priceImpactPct: quote.priceImpactPct,
+          routeLabel: quote.routeLabel,
+          terminalFailure: false,
+          abortedGate: true,
+          attempts: attempt,
+          effectiveTokensRaw: sellAmountRaw,
+          errorClass: "gate",
+        };
+      }
+    }
+
+    const tip = cappedJitoTipLamports();
+    const feeMult = priorityFeeMultiplier(
+      attempt === 1 ? "unknown" : lastErrorClass,
+      attempt
+    );
+    const priorityFee =
+      tip > 0 ? 0 : cappedPriorityFeeLamports(feeMult);
+    const priorityLevel =
+      attempt >= 2 &&
+      (lastErrorClass === "ambiguous" || lastErrorClass === "rpc")
+        ? "veryHigh"
+        : attempt >= 2
+          ? "high"
+          : "high";
+    if (attempt > 1 && tip === 0) {
+      console.log(
+        `[live] priority fee attempt=${attempt} maxLamports=${priorityFee} level=${priorityLevel} (×${feeMult.toFixed(2)})`
+      );
+    }
+    const built = await buildJupiterSwap({
+      quote,
+      userPublicKey,
+      jitoTipLamports: tip,
+      priorityFeeMaxLamports: priorityFee,
+      priorityLevel,
+    });
+    if (!built.ok || !built.swapTransactionBase64) {
+      lastError = annotateJupiterError(built.error ?? "build falhou");
+      lastError = `build: ${lastError}`;
+      lastErrorClass = classifyLiveError(built.error ?? lastError);
+      // simulationError com 6024/6025/etc. — retry cego queima tempo; sem tip ainda.
+      if (
+        isJupiterNonRetryable(built.error) ||
+        isJupiterInsufficientFunds(built.error) ||
+        isDefinitiveQuoteOrAmountError(built.error)
+      ) {
+        return {
+          ok: false,
+          error: lastError,
+          dryRun,
+          publicKey: userPublicKey,
+          priceImpactPct: quote.priceImpactPct,
+          routeLabel: quote.routeLabel,
+          terminalFailure: true,
+          attempts: attempt,
+          effectiveTokensRaw: sellAmountRaw,
+          errorClass: lastErrorClass,
+        };
+      }
+      continue;
+    }
+
+    if (built.lastValidBlockHeight != null) {
+      lastLvbh = built.lastValidBlockHeight;
+    }
+
+    const sent = await sendWithTip({
+      swapTransactionBase64: built.swapTransactionBase64,
+      lastValidBlockHeight: built.lastValidBlockHeight,
+      dryRun,
+    });
+
+    if (sent.signature) lastSig = sent.signature;
+
+    if (sent.ok && (sent.dryRun || sent.confirmed)) {
+      const fill = buildFill({
+        side: opts.side,
+        midUsd: opts.midUsd,
+        notionalUsd: opts.notionalUsd,
+        tokensRaw: opts.side === "sell" ? sellAmountRaw : opts.tokensRaw,
+        reason: opts.reason,
+        quoteIn: quote.inAmount,
+        quoteOut: quote.outAmount,
+        signature: sent.signature,
+        dryRun: !!sent.dryRun || dryRun,
+      });
+      if (sent.signature) {
+        console.log(
+          `[live] ${opts.side} confirmada sig=${sent.signature} attempt=${attempt}`
+        );
+      }
+      return {
+        ok: true,
+        fill,
+        dryRun: !!sent.dryRun || dryRun,
+        signature: sent.signature,
+        publicKey: sent.publicKey ?? userPublicKey,
+        routeLabel: quote.routeLabel,
+        priceImpactPct: quote.priceImpactPct,
+        attempts: attempt,
+        effectiveTokensRaw: sellAmountRaw,
+      };
+    }
+
+    lastError = annotateJupiterError(sent.error ?? "envio falhou");
+    lastErrorClass = sent.confirmationAmbiguous
+      ? "ambiguous"
+      : classifyLiveError(lastError);
+
+    // Confirmação ambígua (expire) ou fail com sig → poll sig + ATA antes de falhar.
+    if (!dryRun && (sent.confirmationAmbiguous || sent.signature)) {
+      try {
+        const resolved = await resolveAmbiguousByChain({
+          side: opts.side,
+          userPublicKey,
+          balBefore,
+          signature: sent.signature,
+          lastValidBlockHeight: built.lastValidBlockHeight ?? lastLvbh,
+          probes: sent.confirmationAmbiguous ? 5 : 3,
+        });
+        console.log(
+          `[live] pós-send chain check: ${resolved.resolved} — ${resolved.detail}`
+        );
+
+        if (opts.side === "sell" && resolved.resolved === "sold") {
+          const fill = buildFill({
+            side: opts.side,
+            midUsd: opts.midUsd,
+            notionalUsd: opts.notionalUsd,
+            tokensRaw: sellAmountRaw ?? opts.tokensRaw,
+            reason: opts.reason,
+            quoteIn: quote.inAmount,
+            quoteOut: quote.outAmount,
+            signature: sent.signature,
+            dryRun: false,
+          });
+          console.log(
+            `[live] sell OK via sig/ATA (${resolved.detail}) sig=${sent.signature ?? "(n/a)"}`
+          );
+          return {
+            ok: true,
+            fill,
+            dryRun: false,
+            signature: sent.signature,
+            publicKey: sent.publicKey ?? userPublicKey,
+            routeLabel: quote.routeLabel,
+            priceImpactPct: quote.priceImpactPct,
+            inferredFromBalance: true,
+            attempts: attempt,
+            effectiveTokensRaw: sellAmountRaw,
+          };
+        }
+
+        if (opts.side === "buy" && resolved.resolved === "bought") {
+          // Partial fill: tokensRaw = delta real on-chain (não só quote).
+          let outRaw = quote.outAmount;
+          if (
+            resolved.balAfter != null &&
+            balBefore !== null &&
+            resolved.balAfter > balBefore
+          ) {
+            outRaw = (resolved.balAfter - balBefore).toString();
+          } else if (
+            resolved.balAfter != null &&
+            balBefore === null &&
+            resolved.balAfter > 0n
+          ) {
+            outRaw = resolved.balAfter.toString();
+          }
+          const fill = buildFill({
+            side: opts.side,
+            midUsd: opts.midUsd,
+            notionalUsd: opts.notionalUsd,
+            reason: opts.reason,
+            quoteIn: quote.inAmount,
+            quoteOut: outRaw,
+            signature: sent.signature,
+            dryRun: false,
+          });
+          console.log(
+            `[live] buy OK via sig/ATA (${resolved.detail}) sig=${sent.signature ?? "(n/a)"} outRaw=${outRaw}`
+          );
+          return {
+            ok: true,
+            fill,
+            dryRun: false,
+            signature: sent.signature,
+            publicKey: sent.publicKey ?? userPublicKey,
+            routeLabel: quote.routeLabel,
+            priceImpactPct: quote.priceImpactPct,
+            inferredFromBalance: true,
+            attempts: attempt,
+          };
+        }
+
+        if (opts.side === "sell" && resolved.resolved === "unchanged") {
+          console.log(
+            `[live] sell ambígua/expire mas mint ainda presente; retry se houver tentativas`
+          );
+        } else if (opts.side === "buy" && resolved.resolved === "unchanged") {
+          console.log(
+            `[live] buy ambígua/expire sem tokens novos; re-quote+resend com fee↑ se houver tentativas`
+          );
+        }
+      } catch (err) {
+        console.log(`[live] checagem sig/ATA falhou: ${String(err)}`);
+        lastErrorClass = "rpc";
+      }
+    }
+
+    // InsufficientFunds (6024/0x1788): um re-clamp + 1 retry; senão terminal.
+    // Slippage (6001): retry com quote fresco ainda faz sentido.
+    if (isJupiterInsufficientFunds(lastError)) {
+      lastErrorClass = "insufficient_funds";
+      let ghost = false;
+      if (!dryRun && opts.side === "sell") {
+        try {
+          const conn = heliusConnection();
+          const bal = await getMintBalanceRaw(
+            conn,
+            userPublicKey,
+            appConfig.mint
+          );
+          ghost = bal === 0n;
+          if (!ghost && sellAmountRaw) {
+            const wanted = BigInt(sellAmountRaw);
+            const capped = clampSellToBalance(wanted, bal);
+            if (capped > 0n && capped < wanted) {
+              sellAmountRaw = capped.toString();
+              console.log(
+                `[live] 0x1788 InsufficientFunds — clamp para ${sellAmountRaw} e retry (1×)`
+              );
+              continue;
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      // Buy 0x1788: pode ser race ATA/SOL wrap — 1 retry interno; senão terminal p/ cooldown L1.
+      if (opts.side === "buy" && attempt < maxAttempts) {
+        console.log(
+          `[live] buy 0x1788 — re-quote+resend (attempt ${attempt}/${maxAttempts})`
+        );
+        continue;
+      }
+      return {
+        ok: false,
+        error: lastError,
+        dryRun,
+        signature: sent.signature,
+        publicKey: sent.publicKey ?? userPublicKey,
+        priceImpactPct: quote.priceImpactPct,
+        routeLabel: quote.routeLabel,
+        terminalFailure: true,
+        ghostInventory: ghost,
+        attempts: attempt,
+        effectiveTokensRaw: sellAmountRaw,
+        errorClass: "insufficient_funds",
+      };
+    }
+
+    // Outros erros Jupiter definitivos (6025/6014/6008) — sem retry (evita fee drain).
+    if (isJupiterNonRetryable(lastError)) {
+      lastErrorClass = "definitive";
+      return {
+        ok: false,
+        error: lastError,
+        dryRun,
+        signature: sent.signature,
+        publicKey: sent.publicKey ?? userPublicKey,
+        priceImpactPct: quote.priceImpactPct,
+        routeLabel: quote.routeLabel,
+        terminalFailure: true,
+        attempts: attempt,
+        effectiveTokensRaw: sellAmountRaw,
+        errorClass: "definitive",
+      };
+    }
+
+    // Falha on-chain definitiva (não ambígua) — não faz sentido retry cego
+    // (exceto slippage: quote fresco pode passar).
+    if (
+      !sent.confirmationAmbiguous &&
+      (sent.signature || lastError.includes("envio RPC")) &&
+      (sent.error?.includes("on-chain err") ||
+        (!isJupiterSlippage(lastError) &&
+          lastError.includes("custom program error")))
+    ) {
+      lastErrorClass = classifyLiveError(lastError);
+      return {
+        ok: false,
+        error: lastError,
+        dryRun,
+        signature: sent.signature,
+        publicKey: sent.publicKey ?? userPublicKey,
+        priceImpactPct: quote.priceImpactPct,
+        routeLabel: quote.routeLabel,
+        terminalFailure: true,
+        attempts: attempt,
+        effectiveTokensRaw: sellAmountRaw,
+        errorClass: lastErrorClass,
+      };
+    }
+  }
+
+  // Retries esgotados — última checagem ATA (late land) antes de falhar.
+  if (!dryRun && lastSig) {
+    try {
+      const late = await resolveAmbiguousByChain({
+        side: opts.side,
+        userPublicKey,
+        balBefore,
+        signature: lastSig,
+        lastValidBlockHeight: lastLvbh,
+        probes: 3,
+      });
+      if (
+        (opts.side === "buy" && late.resolved === "bought") ||
+        (opts.side === "sell" && late.resolved === "sold")
+      ) {
+        let outRaw = lastQuoteOut !== "0" ? lastQuoteOut : "0";
+        if (
+          opts.side === "buy" &&
+          late.balAfter != null &&
+          balBefore !== null &&
+          late.balAfter > balBefore
+        ) {
+          outRaw = (late.balAfter - balBefore).toString();
+        }
+        const fill = buildFill({
+          side: opts.side,
+          midUsd: opts.midUsd,
+          notionalUsd: opts.notionalUsd,
+          tokensRaw:
+            opts.side === "sell"
+              ? sellAmountRaw ?? opts.tokensRaw
+              : undefined,
+          reason: opts.reason,
+          quoteIn:
+            lastQuoteIn !== "0"
+              ? lastQuoteIn
+              : opts.side === "sell"
+                ? (sellAmountRaw ?? opts.tokensRaw ?? "0")
+                : "0",
+          quoteOut: opts.side === "buy" ? outRaw : lastQuoteOut,
+          signature: lastSig,
+          dryRun: false,
+        });
+        console.log(
+          `[live] ${opts.side} OK late-land após retries esgotados (${late.detail})`
+        );
+        return {
+          ok: true,
+          fill,
+          dryRun: false,
+          signature: lastSig,
+          publicKey: userPublicKey,
+          routeLabel: lastRoute,
+          priceImpactPct: lastImpact,
+          inferredFromBalance: true,
+          attempts: maxAttempts,
+          effectiveTokensRaw: sellAmountRaw,
+        };
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // Token ainda presente (ou buy sem tokens) = não marcar FLAT / não fingir sucesso.
+  return {
+    ok: false,
+    error: lastError,
+    dryRun,
+    signature: lastSig,
+    publicKey: userPublicKey,
+    routeLabel: lastRoute,
+    priceImpactPct: lastImpact,
+    terminalFailure: true,
+    attempts: maxAttempts,
+    effectiveTokensRaw: sellAmountRaw,
+    errorClass: lastErrorClass,
+  };
+}
