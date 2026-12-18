@@ -1,0 +1,236 @@
+/**
+ * Padrão VENCEDOR (análise on-chain 10d, 65 episódios — ver ANALISE-10d):
+ * oscilação viva + dip + saída curta.
+ *
+ * Entrada (hard gates): volume 10m ≥ OPP_MIN_VOL10_USD, tendência 10m > -5%
+ * (não comprar faca), dip ≥5% abaixo do topo de 10m (não chasing).
+ * Burst (antecipação, score): aceleração de volume/txns, buy pressure m5,
+ * higher-lows/green streak — fluxo chegando antes do preço refletir tudo.
+ * Saída: TP líquido, trailing, proteção breakeven, hard stop, time-stop.
+ * Token pode ser lixo; o que não pode é virar bag.
+ */
+
+export interface Candle1m {
+  ts: number; // epoch seconds (início do candle)
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volumeUsd: number;
+}
+
+export interface DexFlowStats {
+  volumeM5Usd: number | null;
+  volumeH1Usd: number | null;
+  buysM5: number | null;
+  sellsM5: number | null;
+  buysH1: number | null;
+  sellsH1: number | null;
+  priceChangeM5Pct: number | null;
+  priceChangeH1Pct: number | null;
+  liquidityUsd: number | null;
+}
+
+export interface OpportunityConfig {
+  minVol10Usd: number;
+  minTrend10Pct: number;
+  minDipPct: number;
+  maxDipPct: number;
+  minScore: number;
+  strongScore: number;
+}
+
+export interface OpportunityVerdict {
+  pass: boolean;
+  strong: boolean;
+  score: number;
+  fails: string[];
+  metrics: {
+    candles: number;
+    vol10Usd: number;
+    trend10Pct: number;
+    dipFromHigh10Pct: number;
+    range10Pct: number;
+    volAccel1m: number | null;
+    volAccel3m: number | null;
+    buyPressureM5: number | null;
+    txnAccel: number | null;
+    greenStreak: number;
+    higherLows: boolean;
+    velocity5mPct: number | null;
+  };
+  detail: string;
+}
+
+const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
+
+export function evaluateOpportunity(
+  candlesIn: Candle1m[],
+  flow: DexFlowStats | null,
+  cfg: OpportunityConfig
+): OpportunityVerdict {
+  const candles = [...candlesIn]
+    .filter((c) => c.close > 0 && c.high > 0 && c.low > 0)
+    .sort((a, b) => a.ts - b.ts);
+  const last10 = candles.slice(-10);
+  const fails: string[] = [];
+
+  if (last10.length < 8) {
+    return {
+      pass: false,
+      strong: false,
+      score: 0,
+      fails: [`candles insuficientes (${last10.length}/8)`],
+      metrics: {
+        candles: last10.length, vol10Usd: 0, trend10Pct: 0,
+        dipFromHigh10Pct: 0, range10Pct: 0, volAccel1m: null,
+        volAccel3m: null, buyPressureM5: null, txnAccel: null,
+        greenStreak: 0, higherLows: false, velocity5mPct: null,
+      },
+      detail: "sem histórico 1m suficiente p/ padrão vencedor",
+    };
+  }
+
+  const first = last10[0]!;
+  const last = last10[last10.length - 1]!;
+  const vol10 = last10.reduce((s, c) => s + Math.max(0, c.volumeUsd), 0);
+  const high10 = Math.max(...last10.map((c) => c.high));
+  const low10 = Math.min(...last10.map((c) => c.low));
+  const trend10Pct = (last.close / first.open - 1) * 100;
+  const dipPct = (1 - last.close / high10) * 100;
+  const range10Pct = (high10 / low10 - 1) * 100;
+
+  const prev5 = last10.slice(-6, -1);
+  const avgPrev5Vol = prev5.length
+    ? prev5.reduce((s, c) => s + c.volumeUsd, 0) / prev5.length
+    : 0;
+  const volAccel1m = avgPrev5Vol > 0 ? last.volumeUsd / avgPrev5Vol : null;
+  const last3Vol = last10.slice(-3).reduce((s, c) => s + c.volumeUsd, 0);
+  const prev7 = last10.slice(0, -3);
+  const avgPrev7Vol = prev7.length
+    ? prev7.reduce((s, c) => s + c.volumeUsd, 0) / prev7.length
+    : 0;
+  const volAccel3m =
+    avgPrev7Vol > 0 ? last3Vol / 3 / avgPrev7Vol : null;
+
+  let buyPressureM5: number | null = null;
+  let txnAccel: number | null = null;
+  if (flow && flow.buysM5 != null && flow.sellsM5 != null) {
+    const tot = flow.buysM5 + flow.sellsM5;
+    if (tot > 0) buyPressureM5 = flow.buysM5 / tot;
+    if (flow.buysH1 != null && flow.sellsH1 != null) {
+      const h1Rate = (flow.buysH1 + flow.sellsH1) / 12;
+      if (h1Rate > 0) txnAccel = tot / h1Rate;
+    }
+  }
+
+  let greenStreak = 0;
+  for (let i = last10.length - 1; i >= 0; i--) {
+    if (last10[i]!.close >= last10[i]!.open) greenStreak++;
+    else break;
+  }
+  const tail3 = last10.slice(-3);
+  const higherLows =
+    tail3.length === 3 &&
+    tail3[1]!.low >= tail3[0]!.low &&
+    tail3[2]!.low >= tail3[1]!.low;
+  const c5ago = last10[last10.length - 6];
+  const velocity5mPct = c5ago ? (last.close / c5ago.close - 1) * 100 : null;
+
+  // Hard gates do padrão (não negociáveis sem mudar config).
+  if (vol10 < cfg.minVol10Usd)
+    fails.push(`vol10 $${vol10.toFixed(0)} < $${cfg.minVol10Usd}`);
+  if (trend10Pct <= cfg.minTrend10Pct)
+    fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ ${cfg.minTrend10Pct}% (faca)`);
+  if (dipPct < cfg.minDipPct)
+    fails.push(`dip ${dipPct.toFixed(1)}% < ${cfg.minDipPct}% (chasing topo)`);
+  if (dipPct > cfg.maxDipPct)
+    fails.push(`dip ${dipPct.toFixed(1)}% > ${cfg.maxDipPct}% (colapso, não dip)`);
+
+  // Score 0–100: qualidade da oscilação + burst de fluxo.
+  const volScore = 25 * clamp01(Math.log10(Math.max(vol10, 1) / 1_000) / Math.log10(60));
+  const dipScore =
+    dipPct >= cfg.minDipPct && dipPct <= 25
+      ? 20 * clamp01(1 - Math.abs(dipPct - 12) / 18)
+      : 0;
+  const trendScore =
+    trend10Pct > cfg.minTrend10Pct
+      ? 15 * clamp01(1 - Math.abs(trend10Pct - 12) / 45)
+      : 0;
+  const burstScore =
+    10 * clamp01(((volAccel1m ?? 0) - 0.7) / 2.3) +
+    5 * clamp01(((volAccel3m ?? 0) - 0.7) / 1.8) +
+    5 * clamp01(((txnAccel ?? 0) - 0.8) / 2.2);
+  const pressureScore =
+    buyPressureM5 == null ? 5 : 10 * clamp01((buyPressureM5 - 0.4) / 0.35);
+  const structureScore =
+    (higherLows ? 5 : 0) + 5 * clamp01(greenStreak / 3);
+  const score = Math.round(
+    volScore + dipScore + trendScore + burstScore + pressureScore + structureScore
+  );
+
+  if (score < cfg.minScore) fails.push(`score ${score} < ${cfg.minScore}`);
+
+  const pass = fails.length === 0;
+  const metrics = {
+    candles: last10.length,
+    vol10Usd: vol10,
+    trend10Pct,
+    dipFromHigh10Pct: dipPct,
+    range10Pct,
+    volAccel1m,
+    volAccel3m,
+    buyPressureM5,
+    txnAccel,
+    greenStreak,
+    higherLows,
+    velocity5mPct,
+  };
+  const detail =
+    `opp score=${score} vol10=$${vol10.toFixed(0)} trend10=${trend10Pct.toFixed(1)}% ` +
+    `dip=-${dipPct.toFixed(1)}% range=${range10Pct.toFixed(0)}% ` +
+    `volAccel=${volAccel1m?.toFixed(2) ?? "—"}x txnAccel=${txnAccel?.toFixed(2) ?? "—"}x ` +
+    `buyPress=${buyPressureM5 != null ? (buyPressureM5 * 100).toFixed(0) + "%" : "—"} ` +
+    `green=${greenStreak} HL=${higherLows ? "sim" : "não"}` +
+    (fails.length ? ` | FAIL: ${fails.join("; ")}` : " | PADRÃO VENCEDOR ✓");
+  return { pass, strong: pass && score >= cfg.strongScore, score, fails, metrics, detail };
+}
+
+export interface OpportunityExitConfig {
+  takeProfitPct: number;
+  stopLossPct: number;
+  timeStopMs: number;
+  trailingArmPct: number;
+  trailingGivebackPp: number;
+  breakevenArmPct: number;
+  breakevenFloorPct: number;
+}
+
+export type OpportunityExitKind =
+  | "take_profit"
+  | "hard_stop"
+  | "time_stop"
+  | "trailing"
+  | "breakeven_protect"
+  | "hold";
+
+export function evaluateOpportunityExit(input: {
+  /** PnL líquido estimado %: (quoteSellAll/custoOp − 1) × 100. */
+  netPct: number;
+  peakNetPct: number;
+  heldMs: number;
+  cfg: OpportunityExitConfig;
+}): { sell: boolean; kind: OpportunityExitKind; reason: string } {
+  const { netPct, peakNetPct, heldMs, cfg } = input;
+  if (netPct >= cfg.takeProfitPct)
+    return { sell: true, kind: "take_profit", reason: `opp TP líquido ${netPct.toFixed(2)}% ≥ ${cfg.takeProfitPct}%` };
+  if (netPct <= -cfg.stopLossPct)
+    return { sell: true, kind: "hard_stop", reason: `opp HARD STOP ${netPct.toFixed(2)}% ≤ −${cfg.stopLossPct}% (corta antes da cauda)` };
+  if (peakNetPct >= cfg.trailingArmPct && netPct <= peakNetPct - cfg.trailingGivebackPp)
+    return { sell: true, kind: "trailing", reason: `opp TRAILING pico ${peakNetPct.toFixed(2)}% → ${netPct.toFixed(2)}% (giveback ≥${cfg.trailingGivebackPp}pp)` };
+  if (peakNetPct >= cfg.breakevenArmPct && netPct <= cfg.breakevenFloorPct)
+    return { sell: true, kind: "breakeven_protect", reason: `opp BREAKEVEN pico ${peakNetPct.toFixed(2)}% → ${netPct.toFixed(2)}% ≤ ${cfg.breakevenFloorPct}% (não devolve o lucro)` };
+  if (cfg.timeStopMs > 0 && heldMs >= cfg.timeStopMs)
+    return { sell: true, kind: "time_stop", reason: `opp TIME-STOP ${Math.round(heldMs / 1000)}s ≥ ${Math.round(cfg.timeStopMs / 1000)}s net=${netPct.toFixed(2)}% (oportunidade expirou)` };
+  return { sell: false, kind: "hold", reason: `opp hold net=${netPct.toFixed(2)}% pico=${peakNetPct.toFixed(2)}% held=${Math.round(heldMs / 1000)}s` };
+}

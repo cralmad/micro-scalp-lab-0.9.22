@@ -1,0 +1,73 @@
+// Smoke offline do padrão vencedor: gates de entrada, burst score e saídas.
+import assert from "node:assert";
+import {
+  evaluateOpportunity,
+  evaluateOpportunityExit,
+} from "../src/signals/opportunity.ts";
+
+const cfg = {
+  minVol10Usd: 15_000, minTrend10Pct: -5, minDipPct: 5,
+  maxDipPct: 45, minScore: 55, strongScore: 75,
+};
+const exitCfg = {
+  takeProfitPct: 5.5, stopLossPct: 8, timeStopMs: 12 * 60_000,
+  trailingArmPct: 8, trailingGivebackPp: 4,
+  breakevenArmPct: 4, breakevenFloorPct: 0.5,
+};
+const mk = (closes, vol = 3_000, spread = 0.06) =>
+  closes.map((c, i) => ({
+    ts: 1_700_000_000 + i * 60,
+    open: i === 0 ? c : closes[i - 1],
+    high: c * (1 + spread / 2), low: c * (1 - spread / 2),
+    close: c, volumeUsd: Array.isArray(vol) ? vol[i] : vol,
+  }));
+const flow = {
+  volumeM5Usd: 20_000, volumeH1Usd: 120_000,
+  buysM5: 90, sellsM5: 50, buysH1: 600, sellsH1: 500,
+  priceChangeM5Pct: 4, priceChangeH1Pct: 18, liquidityUsd: 40_000,
+};
+
+// 1) Oscilação viva + dip: sobe, corrige ~12% do topo, volume acelera.
+const winner = mk(
+  [100, 108, 118, 126, 132, 128, 122, 118, 117, 118.5],
+  [2000, 2500, 3000, 3500, 4000, 3000, 2500, 2800, 4200, 6500]
+);
+const v1 = evaluateOpportunity(winner, flow, cfg);
+assert.equal(v1.pass, true, `padrão vencedor deveria passar: ${v1.detail}`);
+assert.ok(v1.score >= 55, v1.detail);
+
+// 2) Chasing no topo: dip <5% → rejeita mesmo com volume.
+const chasing = mk([100, 105, 110, 115, 120, 124, 127, 129, 130, 131], 4_000);
+const v2 = evaluateOpportunity(chasing, flow, cfg);
+assert.equal(v2.pass, false);
+assert.ok(v2.fails.some((f) => f.includes("chasing")), v2.detail);
+
+// 3) Faca caindo: tendência 10m << -5% → rejeita.
+const knife = mk([130, 124, 118, 112, 106, 100, 95, 91, 88, 86], 4_000);
+const v3 = evaluateOpportunity(knife, flow, cfg);
+assert.equal(v3.pass, false);
+assert.ok(v3.fails.some((f) => f.includes("faca")), v3.detail);
+
+// 4) Sem volume: oscilação morta → rejeita.
+const dead = mk([100, 108, 118, 126, 132, 128, 122, 118, 117, 118.5], 300);
+const v4 = evaluateOpportunity(dead, flow, cfg);
+assert.equal(v4.pass, false);
+assert.ok(v4.fails.some((f) => f.includes("vol10")), v4.detail);
+
+// 5) Burst aumenta score vs mesmo preço sem fluxo/aceleração.
+const flatVol = mk([100, 108, 118, 126, 132, 128, 122, 118, 117, 118.5], 3_200);
+const v5 = evaluateOpportunity(flatVol, null, cfg);
+assert.ok(v1.score > v5.score, `burst deveria pontuar mais: ${v1.score} vs ${v5.score}`);
+
+// Saídas
+const ex = (netPct, peakNetPct, heldMs) =>
+  evaluateOpportunityExit({ netPct, peakNetPct, heldMs, cfg: exitCfg });
+assert.equal(ex(5.6, 5.6, 60_000).kind, "take_profit");
+assert.equal(ex(-8.1, 0, 60_000).kind, "hard_stop");
+assert.equal(ex(-2, 1, 12 * 60_000).kind, "time_stop");
+assert.equal(ex(5, 9.5, 300_000).kind, "trailing");
+assert.equal(ex(0.2, 4.5, 300_000).kind, "breakeven_protect");
+assert.equal(ex(2, 2, 120_000).kind, "hold");
+assert.equal(ex(6, 6, 13 * 60_000).kind, "take_profit", "TP antes do time-stop");
+
+console.log("opportunity-smoke OK", { winnerScore: v1.score, noBurstScore: v5.score });

@@ -19,7 +19,8 @@ function selectedMode() {
 
 function selectedStrategy() {
   const s = form.elements.namedItem("STRATEGY");
-  return s && String(s.value).toLowerCase() === "auto" ? "auto" : "grid";
+  const v = s ? String(s.value).toLowerCase() : "grid";
+  return v === "auto" || v === "opportunity" ? v : "grid";
 }
 
 function formToConfig() {
@@ -46,6 +47,14 @@ function validateMintConfig(config) {
 function validateAutoConfig(config) {
   const mintBad = validateMintConfig(config);
   if (mintBad) return mintBad;
+  if ((config.STRATEGY || "").toLowerCase() === "opportunity") {
+    if (!(Number(config.OPP_BUY_SOL) > 0)) return "OPP_BUY_SOL deve ser > 0";
+    if (Number(config.OPP_BUY_SOL_STRONG) < Number(config.OPP_BUY_SOL))
+      return "OPP_BUY_SOL_STRONG deve ser ≥ OPP_BUY_SOL";
+    if (Number(config.AUTO_MAX_SOL) < Number(config.OPP_BUY_SOL))
+      return "AUTO_MAX_SOL (teto) deve ser ≥ OPP_BUY_SOL";
+    return null;
+  }
   if ((config.STRATEGY || "").toLowerCase() !== "auto") return null;
   const buyMin = Number(config.AUTO_BUY_SOL_MIN);
   const buyMax = Number(config.AUTO_BUY_SOL_MAX);
@@ -126,7 +135,9 @@ function fillForm(config) {
   }
   const strat = form.elements.namedItem("STRATEGY");
   if (strat) {
-    strat.value = config.STRATEGY === "auto" ? "auto" : "grid";
+    strat.value = ["auto", "opportunity"].includes(config.STRATEGY)
+      ? config.STRATEGY
+      : "grid";
   }
   lastKnownMint = String(config.MINT || "").trim();
   updateStartLabel();
@@ -137,8 +148,11 @@ function updateStartLabel() {
   const btn = $("btnStart");
   if (!btn) return;
   const auto = selectedStrategy() === "auto";
+  const opp = selectedStrategy() === "opportunity";
   const live = selectedMode() === "live";
-  if (auto) {
+  if (opp) {
+    btn.textContent = live ? "Start Oportunidade live…" : "Start Oportunidade paper";
+  } else if (auto) {
     btn.textContent = live ? "Start Auto live…" : "Start Auto paper";
   } else {
     btn.textContent = live ? "Start live…" : "Start paper";
@@ -171,18 +185,23 @@ function syncMinProfitFieldNames(auto) {
 }
 
 function updateStrategyUi() {
-  const auto = selectedStrategy() === "auto";
+  const opp = selectedStrategy() === "opportunity";
+  const auto = selectedStrategy() === "auto" || opp;
   const autoFields = $("autoFields");
   const gridFields = $("gridFields");
   const btnAuto = $("btnAuto");
   const hint = $("strategyHint");
   if (autoFields) autoFields.hidden = !auto;
+  const oppFields = $("oppFields");
+  if (oppFields) oppFields.hidden = !opp;
   if (gridFields) gridFields.hidden = auto;
   if (btnAuto) btnAuto.classList.toggle("autoOn", auto);
   if (hint) {
-    hint.textContent = auto
-      ? "Auto: queda % vs última compra; vende se net ≥ lucro mín. (MIN_PROFIT_*) / piso 1%; teto AUTO_MAX_SOL; Rodada única = 1 lucro encerra."
-      : "Grade = fatias SELL_%. Auto = queda vs última + lucro por custo da operação.";
+    hint.textContent = opp
+      ? "Oportunidade (padrão vencedor): só entra com volume10m alto + dip + burst; single-shot; sai em TP/SL/time-stop/trailing. Ajuste AUTO_MAX_SOL (teto) no painel Automático."
+      : auto
+        ? "Auto: queda % vs última compra; vende se net ≥ lucro mín. (MIN_PROFIT_*) / piso 1%; teto AUTO_MAX_SOL; Rodada única = 1 lucro encerra."
+        : "Grade = fatias SELL_%. Auto = queda vs última + lucro por custo da operação.";
   }
   syncMinProfitFieldNames(auto);
   updateStartLabel();

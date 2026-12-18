@@ -25,6 +25,10 @@
  * 12) POOL_ADDRESS vazio → resolve melhor par SOL (Dex/Gecko) no boot; falha clara se não achar.
  * 13) Pool manual/auto: hard-fail se base/quote Dex ≠ MINT (anti token errado).
  *
+ * STRATEGY=opportunity (padrão vencedor): entrada só com oscilação viva +
+ * dip + burst de fluxo; single-shot; saída TP/SL/time-stop/trailing/BE.
+ * Reusa execução Auto (custo da operação, sell-all 1tx, ATA close).
+ *
  * Docs: ../modo-auto-custo-operacao.md · ../guia-executar-bot-node-local.md
  *       ../live-buy-resilience-0913.md · ../sell-rpc-hold-0914.md
  *       ../pool-auto-mint-0915.md
@@ -38,6 +42,7 @@ import {
   effectiveFeeFloorPct,
   formatAutoSummary,
   formatGridSummary,
+  formatOpportunitySummary,
   effectiveTokenDecimals,
   roundUsd,
   setPoolAddress,
@@ -55,6 +60,16 @@ import {
 } from "./market/jupiter-quote.js";
 import { sleep } from "./market/http-retry.js";
 import { evaluateGrid } from "./signals/rules.js";
+import {
+  evaluateOpportunity,
+  evaluateOpportunityExit,
+  type OpportunityExitKind,
+} from "./signals/opportunity.js";
+import {
+  fetchOpportunityCandles,
+  flowFromTick,
+} from "./market/opportunity-feed.js";
+import { fetchJupiterPriceTick } from "./market/jupiter-price.js";
 import {
   autoSellRetryMarginGate,
   evaluateAuto,
@@ -204,6 +219,12 @@ let buyInFlight = false;
 let seedAttempted = false;
 /** Auto: ciclos com lucro (quote/recebido > custo da op). */
 let autoOpWins = 0;
+/** Opportunity: pico do PnL líquido estimado % no episódio atual. */
+let oppPeakNetPct = -100;
+/** Timestamp da última saída flat (janela de reentrada opp). */
+let lastExitAtMs = 0;
+let oppLastSnapshotEventAtMs = 0;
+let oppSolPriceRefreshedAtMs = 0;
 const liqHistory: LiqSample[] = [];
 let lossesStreak = 0;
 let lastRpcOkAt: number | null = null;
@@ -240,7 +261,34 @@ function isLiveExec(): boolean {
 }
 
 function isAutoStrategy(): boolean {
-  return appConfig.strategy === "auto";
+  // Opportunity reusa a máquina Auto (custo op, sell-all, seed, ATA close).
+  return appConfig.strategy === "auto" || appConfig.strategy === "opportunity";
+}
+
+function isOppStrategy(): boolean {
+  return appConfig.strategy === "opportunity";
+}
+
+/**
+ * SOL_PRICE_USD estático distorce o lote em SOL (notional USD → lamports).
+ * No modo opp, refresca via Jupiter Price (throttle 60s); falha = mantém.
+ */
+async function refreshSolPriceIfOpp(): Promise<void> {
+  if (!isOppStrategy()) return;
+  const now = Date.now();
+  if (now - oppSolPriceRefreshedAtMs < 60_000) return;
+  oppSolPriceRefreshedAtMs = now;
+  try {
+    const t = await fetchJupiterPriceTick(appConfig.solMint);
+    if (t.priceUsd > 0 && Math.abs(t.priceUsd / appConfig.solPriceUsd - 1) > 0.02) {
+      log(
+        `OPP SOL_PRICE_USD ${appConfig.solPriceUsd} → ${t.priceUsd.toFixed(2)} (Jupiter Price; lote em SOL fiel)`
+      );
+      appConfig.solPriceUsd = t.priceUsd;
+    }
+  } catch (err) {
+    log(`OPP refresh SOL price falhou (mantém ${appConfig.solPriceUsd}): ${String(err)}`);
+  }
 }
 
 function oldestHeldMs(): number {
@@ -1339,6 +1387,7 @@ function resetAutoCycle(): void {
   l1FailCount = 0;
   // Pós-flat: próximo ciclo pode comprar L1 normalmente (seed só no boot).
   startedWithExistingBalance = false;
+  oppPeakNetPct = -100;
 }
 
 /** Rebuys liberadas? Seed c/ saldo exige AUTO_ALLOW_REBUYS; start flat = sempre. */
@@ -1760,7 +1809,8 @@ async function closeEmptyAtaAfterFlat(reason: string): Promise<{
  */
 async function sellAllAuto(
   midUsd: number,
-  reason: string
+  reason: string,
+  opts?: { forceExit?: boolean }
 ): Promise<{
   ok: boolean;
   solReceived: number;
@@ -1865,7 +1915,9 @@ async function sellAllAuto(
       gate = operationProfitGate(fresh.solOut, costAtSell);
     }
   }
-  if (!fresh.ok || !gate.ok) {
+  // forceExit (opp SL/time/trailing): gate de lucro NÃO bloqueia a saída —
+  // só exige quote fresco válido (rota existe). Sem isso, o stop vira bag.
+  if (!fresh.ok || (!gate.ok && !opts?.forceExit)) {
     const transient = !fresh.ok && isTransientQuoteError(fresh.detail);
     appendEvent(paths, {
       type: transient
@@ -1892,7 +1944,7 @@ async function sellAllAuto(
   const slicesSnapshot = [...inventory.slices];
   const tokens = totalTokens(inventory);
   log(
-    `AUTO SELL ALL 1-tx: raw=${amount.raw} (${amount.source}) quote≈${fresh.solOut.toFixed(6)} ≥ custo ${costAtSell.toFixed(6)}+margem | ${gate.detail}`
+    `AUTO SELL ALL 1-tx: raw=${amount.raw} (${amount.source}) quote≈${fresh.solOut.toFixed(6)} vs custo ${costAtSell.toFixed(6)}${opts?.forceExit ? " [forceExit opp]" : ""} | ${gate.detail}`
   );
 
   // Gate no quote fresco de CADA attempt (retry inclusivo) — evita SICLA:
@@ -1907,6 +1959,11 @@ async function sellAllAuto(
         ? otherAmountThreshold
         : outAmount
     );
+    if (opts?.forceExit) {
+      return solOut > 0
+        ? { ok: true }
+        : { ok: false, detail: "forceExit: quote fresco zerado" };
+    }
     const retryGate = autoSellRetryMarginGate(solOut, costAtSell, attempt);
     if (!retryGate.ok) {
       return { ok: false, detail: retryGate.detail };
@@ -2043,7 +2100,8 @@ async function sellAllAuto(
       reason,
       costAtSell,
       solReceived,
-      exitAnchorUsd
+      exitAnchorUsd,
+      opts?.forceExit
     );
   }
 
@@ -2066,7 +2124,8 @@ async function sellAllAutoSliceFallback(
   reason: string,
   costAtStart: number,
   solAlready: number,
-  exitAnchorUsd: number | undefined
+  exitAnchorUsd: number | undefined,
+  forceExit?: boolean
 ): Promise<{
   ok: boolean;
   solReceived: number;
@@ -2083,7 +2142,7 @@ async function sellAllAutoSliceFallback(
 
   while (hasSlices(inventory)) {
     // Re-quote resto + abort gate (nunca reusa quoteSellAll inicial).
-    if (soldCount >= 1) {
+    if (soldCount >= 1 && !forceExit) {
       const remQ = await quoteSellAllSol(midUsd);
       const abort = shouldAbortPartialSellAll({
         slicesSold: soldCount,
@@ -2230,7 +2289,7 @@ async function runAutoTick(
     }
   }
 
-  const decision = evaluateAuto(tick, inventory, {
+  let decision = evaluateAuto(tick, inventory, {
     operationCostSol,
     solBalance,
     quoteSellAllSol: quoteSell,
@@ -2245,6 +2304,135 @@ async function runAutoTick(
     allowRebuys: rebuysAllowedNow(),
     externalCostBlocksSell,
   });
+
+  // ── Opportunity (padrão vencedor): gate de entrada + saídas cirúrgicas ──
+  let oppForceExit = false;
+  if (isOppStrategy()) {
+    await refreshSolPriceIfOpp();
+    const held = hasSlices(inventory);
+    if (held && quoteOk && operationCostSol > 0 && !externalCostBlocksSell) {
+      const netPct = (quoteSell / operationCostSol - 1) * 100;
+      if (netPct > oppPeakNetPct) oppPeakNetPct = netPct;
+      const exit = evaluateOpportunityExit({
+        netPct,
+        peakNetPct: oppPeakNetPct,
+        heldMs: oldestHeldMs(),
+        cfg: {
+          takeProfitPct: appConfig.oppTakeProfitPct,
+          stopLossPct: appConfig.oppStopLossPct,
+          timeStopMs: appConfig.oppTimeStopMs,
+          trailingArmPct: appConfig.oppTrailingArmPct,
+          trailingGivebackPp: appConfig.oppTrailingGivebackPp,
+          breakevenArmPct: appConfig.oppBreakevenArmPct,
+          breakevenFloorPct: appConfig.oppBreakevenFloorPct,
+        },
+      });
+      if (exit.sell) {
+        oppForceExit = true;
+        decision = { action: "sell_all", reason: exit.reason };
+        appendEvent(paths, {
+          type: "opp_exit_trigger",
+          kind: exit.kind as OpportunityExitKind,
+          netPct,
+          peakNetPct: oppPeakNetPct,
+          heldMs: oldestHeldMs(),
+          quoteSellAllSol: quoteSell,
+          operationCostSol,
+        });
+        log(`OPP SAÍDA ${exit.kind}: ${exit.reason}`);
+      } else if (decision.action === "sell_all") {
+        // Gate Auto venderia com +1%; opp espera o alvo do padrão.
+        decision = { action: "hold", reason: exit.reason };
+      } else if (decision.action === "rebuy" && !appConfig.oppAllowRebuy) {
+        decision = {
+          action: "hold",
+          reason: `${exit.reason} | opp single-shot: recompra OFF (OPP_ALLOW_REBUY)`,
+        };
+      }
+    } else if (held && decision.action === "rebuy" && !appConfig.oppAllowRebuy) {
+      decision = {
+        action: "hold",
+        reason: "opp single-shot: recompra OFF (OPP_ALLOW_REBUY) — só saída",
+      };
+    }
+
+    if (!held && !opts?.midDegraded) {
+      // Flat: NUNCA compra imediata — só com padrão vencedor confirmado.
+      try {
+        const candles = await fetchOpportunityCandles(tick);
+        const verdict = evaluateOpportunity(candles, flowFromTick(tick), {
+          minVol10Usd: appConfig.oppMinVol10Usd,
+          minTrend10Pct: appConfig.oppMinTrend10Pct,
+          minDipPct: appConfig.oppMinDipPct,
+          maxDipPct: appConfig.oppMaxDipPct,
+          minScore: appConfig.oppMinScore,
+          strongScore: appConfig.oppStrongScore,
+        });
+        const nowMs = Date.now();
+        if (nowMs - oppLastSnapshotEventAtMs >= 30_000 || verdict.pass) {
+          oppLastSnapshotEventAtMs = nowMs;
+          appendEvent(paths, {
+            type: "opp_snapshot",
+            pass: verdict.pass,
+            strong: verdict.strong,
+            score: verdict.score,
+            fails: verdict.fails,
+            metrics: verdict.metrics,
+            priceUsd: tick.priceUsd,
+          });
+        }
+        if (!verdict.pass) {
+          if (pollCount === 1 || pollCount % 5 === 0) {
+            log(`OPP aguardando padrão: ${verdict.detail}`);
+          }
+          return;
+        }
+        // Janela viva de reentrada: expirou → só padrão FORTE reabre.
+        const sinceExitMs = lastExitAtMs > 0 ? nowMs - lastExitAtMs : 0;
+        if (
+          lastExitAtMs > 0 &&
+          appConfig.oppReentryWindowMs > 0 &&
+          sinceExitMs > appConfig.oppReentryWindowMs &&
+          !verdict.strong
+        ) {
+          if (pollCount % 5 === 0) {
+            log(
+              `OPP reentrada fora da janela viva (${Math.round(sinceExitMs / 60000)}min > ${Math.round(appConfig.oppReentryWindowMs / 60000)}min) e score ${verdict.score} não é forte (≥${appConfig.oppStrongScore}) — aguarda`
+            );
+          }
+          return;
+        }
+        const wantSol = verdict.strong
+          ? appConfig.oppBuySolStrong
+          : appConfig.oppBuySol;
+        const budgetLeft = Math.max(
+          0,
+          appConfig.autoMaxSol - operationCostSol
+        );
+        const free = Math.max(0, solBalance - appConfig.autoSolReserve);
+        const sizeSol = Math.min(wantSol, budgetLeft, free);
+        if (!(sizeSol >= Math.min(wantSol, appConfig.oppBuySol) * 0.999)) {
+          if (pollCount % 5 === 0) {
+            log(
+              `OPP padrão OK mas lote não cabe: want=${wantSol} budget=${budgetLeft.toFixed(6)} free=${free.toFixed(6)} (teto AUTO_MAX_SOL=${appConfig.autoMaxSol})`
+            );
+          }
+          return;
+        }
+        decision = {
+          action: "buy_initial",
+          reason: `${verdict.detail} → compra ${sizeSol.toFixed(6)} SOL${verdict.strong ? " (FORTE)" : ""}`,
+          notionalSol: sizeSol,
+        };
+        log(`OPP ENTRADA: ${decision.reason}`);
+      } catch (err) {
+        if (pollCount === 1 || pollCount % 5 === 0) {
+          log(`OPP snapshot indisponível — sem entrada (fail-closed): ${String(err)}`);
+        }
+        return;
+      }
+    }
+  }
 
   // Mid free degradado (lastTick/fill): sell Jupiter segue; compra no mid stale = risco.
   if (
@@ -2323,7 +2511,7 @@ async function runAutoTick(
         preGate = operationProfitGate(pre.solOut, costBefore);
       }
     }
-    if (!pre.ok || !preGate.ok) {
+    if (!pre.ok || (!preGate.ok && !oppForceExit)) {
       const transient = !pre.ok && isTransientQuoteError(pre.detail);
       appendEvent(paths, {
         type: transient
@@ -2350,7 +2538,9 @@ async function runAutoTick(
       return;
     }
 
-    const sold = await sellAllAuto(tick.priceUsd, decision.reason);
+    const sold = await sellAllAuto(tick.priceUsd, decision.reason, {
+      forceExit: oppForceExit,
+    });
     if (sold.abortedGate) {
       // Já logado em sellAllAuto — posição intacta.
       return;
@@ -2390,6 +2580,7 @@ async function runAutoTick(
       // Flat: zera custo/alvos.
       resetAutoCycle();
       lastExitUsd = exitRef;
+      lastExitAtMs = Date.now();
 
       // Rodada única ON + lucro: encerra sessão — sem reentrada / novas compras.
       if (win && appConfig.autoSingleRound) {
@@ -2797,9 +2988,11 @@ async function main(): Promise<void> {
   metrics = createMetrics(paths.sessionId, appConfig.mint);
 
   const modeLabel = appConfig.mode.toUpperCase();
-  const stratLabel = isAutoStrategy()
-    ? "AUTO (custo da operação)"
-    : "grade DCA fatias";
+  const stratLabel = isOppStrategy()
+    ? "OPPORTUNITY (padrão vencedor)"
+    : isAutoStrategy()
+      ? "AUTO (custo da operação)"
+      : "grade DCA fatias";
   log(`=== micro-scalp-lab ${modeLabel} · ${stratLabel} ===`);
   log(`session=${paths.sessionId}`);
 
@@ -2831,6 +3024,7 @@ async function main(): Promise<void> {
   if (isAutoStrategy()) {
     resetPaperSol(appConfig.autoPaperSolStart);
     log(`Auto: ${formatAutoSummary()}`);
+    if (isOppStrategy()) log(`Opp: ${formatOpportunitySummary()}`);
     log(
       `Lucro Auto (0.9.22): KILL_MIN_QUOTE_SOL UI; tooltips; cov completa → txs; incerto → HOLD até SEED_COST_SOL/ACCEPT; teto AUTO_MAX_SOL=${appConfig.autoMaxSol}`
     );
@@ -2892,6 +3086,7 @@ async function main(): Promise<void> {
       sellFeeBufferSol: appConfig.sellFeeBufferSol,
       grid: formatGridSummary(),
       auto: isAutoStrategy() ? formatAutoSummary() : undefined,
+      opportunity: isOppStrategy() ? formatOpportunitySummary() : undefined,
       autoBuySolMin: appConfig.autoBuySolMin,
       autoBuySolMax: appConfig.autoBuySolMax,
       autoDropPctMin: appConfig.autoDropPctMin,
