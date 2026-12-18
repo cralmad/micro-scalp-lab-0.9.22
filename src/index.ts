@@ -64,6 +64,8 @@ import {
   evaluateOpportunity,
   evaluateOpportunityExit,
   type OpportunityExitKind,
+  PROFILE_PARAMS,
+  type OpportunityProfile,
 } from "./signals/opportunity.js";
 import {
   fetchOpportunityCandles,
@@ -232,6 +234,10 @@ let oppLastStopAtMs = 0;
 let oppPostStopGuard = false;
 /** Timestamp do último take-profit flat (cooldown anti chasing pós-win). */
 let oppLastTpAtMs = 0;
+/** Perfil da oportunidade do episódio atual (saídas/recompra por perfil). */
+let oppProfile: OpportunityProfile = "oscilante";
+/** Wins seguidos na sessão (escala lote no perfil frenético). */
+let oppWinStreak = 0;
 let oppSolPriceRefreshedAtMs = 0;
 const liqHistory: LiqSample[] = [];
 let lossesStreak = 0;
@@ -2326,9 +2332,9 @@ async function runAutoTick(
         peakNetPct: oppPeakNetPct,
         heldMs: oldestHeldMs(),
         cfg: {
-          takeProfitPct: appConfig.oppTakeProfitPct,
-          stopLossPct: appConfig.oppStopLossPct,
-          timeStopMs: appConfig.oppTimeStopMs,
+          takeProfitPct: PROFILE_PARAMS[oppProfile].takeProfitPct,
+          stopLossPct: PROFILE_PARAMS[oppProfile].stopLossPct,
+          timeStopMs: PROFILE_PARAMS[oppProfile].timeStopMs,
           trailingArmPct: appConfig.oppTrailingArmPct,
           trailingGivebackPp: appConfig.oppTrailingGivebackPp,
           breakevenArmPct: appConfig.oppBreakevenArmPct,
@@ -2352,13 +2358,13 @@ async function runAutoTick(
       } else if (decision.action === "sell_all") {
         // Gate Auto venderia com +1%; opp espera o alvo do padrão.
         decision = { action: "hold", reason: exit.reason };
-      } else if (decision.action === "rebuy" && !appConfig.oppAllowRebuy) {
+      } else if (decision.action === "rebuy" && !appConfig.oppAllowRebuy && !PROFILE_PARAMS[oppProfile].allowRebuy) {
         decision = {
           action: "hold",
           reason: `${exit.reason} | opp single-shot: recompra OFF (OPP_ALLOW_REBUY)`,
         };
       }
-    } else if (held && decision.action === "rebuy" && !appConfig.oppAllowRebuy) {
+    } else if (held && decision.action === "rebuy" && !appConfig.oppAllowRebuy && !PROFILE_PARAMS[oppProfile].allowRebuy) {
       decision = {
         action: "hold",
         reason: "opp single-shot: recompra OFF (OPP_ALLOW_REBUY) — só saída",
@@ -2454,9 +2460,14 @@ async function runAutoTick(
           }
           return;
         }
-        const wantSol = verdict.strong
-          ? appConfig.oppBuySolStrong
-          : appConfig.oppBuySol;
+        oppProfile = verdict.profile;
+        const scale =
+          PROFILE_PARAMS[oppProfile].lotScaleOnWin && oppWinStreak > 0
+            ? Math.min(2, 1 + 0.5 * oppWinStreak)
+            : 1;
+        const wantSol =
+          (verdict.strong ? appConfig.oppBuySolStrong : appConfig.oppBuySol) *
+          scale;
         const budgetLeft = Math.max(
           0,
           appConfig.autoMaxSol - operationCostSol
@@ -2641,6 +2652,7 @@ async function runAutoTick(
           `OPP hard-stop flat: cooldown ${Math.round(appConfig.oppStopCooldownMs / 60000)}min + reentrada só score ≥${appConfig.oppPostStopMinScore}`
         );
       }
+      if (isOppStrategy()) oppWinStreak = win ? oppWinStreak + 1 : 0;
       if (isOppStrategy() && oppPendingExitKind === "take_profit") {
         oppLastTpAtMs = lastExitAtMs;
         log(

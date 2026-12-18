@@ -54,6 +54,7 @@ export interface OpportunityConfig {
 }
 
 export interface OpportunityVerdict {
+  profile: OpportunityProfile;
   pass: boolean;
   strong: boolean;
   score: number;
@@ -93,6 +94,7 @@ export function evaluateOpportunity(
 
   if (last10.length < 8) {
     return {
+      profile: "calmo",
       pass: false,
       strong: false,
       score: 0,
@@ -276,7 +278,8 @@ export function evaluateOpportunity(
     `green=${greenStreak} HL=${higherLows ? "sim" : "não"} ` +
     `ampl=${amplitudePct.toFixed(1)}% microDip3=-${microDip3Pct.toFixed(1)}% pos=${posInRange.toFixed(2)}` +
     (fails.length ? ` | FAIL: ${fails.join("; ")}` : " | PADRÃO VENCEDOR ✓");
-  return { pass, strong: pass && score >= cfg.strongScore, score, fails, metrics, detail };
+  const profile = classifyProfile({ amplitudePct, range10Pct, vol10Usd: vol10 });
+  return { profile, pass, strong: pass && score >= cfg.strongScore, score, fails, metrics, detail: detail + ` perfil=${profile}` };
 }
 
 export interface OpportunityExitConfig {
@@ -316,4 +319,35 @@ export function evaluateOpportunityExit(input: {
   if (cfg.timeStopMs > 0 && heldMs >= cfg.timeStopMs)
     return { sell: true, kind: "time_stop", reason: `opp TIME-STOP ${Math.round(heldMs / 1000)}s ≥ ${Math.round(cfg.timeStopMs / 1000)}s net=${netPct.toFixed(2)}% (oportunidade expirou)` };
   return { sell: false, kind: "hold", reason: `opp hold net=${netPct.toFixed(2)}% pico=${peakNetPct.toFixed(2)}% held=${Math.round(heldMs / 1000)}s` };
+}
+
+/**
+ * Perfis de oportunidade (trades reais do Adriano 2026-12-18 + carteira):
+ * - frenetico (TRD): amplitude/range extremos, volume alto. TP curto,
+ *   stop apertado, recompra e lote escalando — repetição é o edge.
+ * - oscilante (CLANKER/BAWK): oscilação viva moderada. Trade cirúrgico
+ *   único, lucro pequeno e rápido (+1–3%), sem insistir.
+ * - calmo: pouca amplitude; só dip fundo, alvo menor, mais tempo.
+ * Atribuição automática pelas métricas do snapshot de entrada.
+ */
+export type OpportunityProfile = "frenetico" | "oscilante" | "calmo";
+export interface ProfileParams {
+  takeProfitPct: number;
+  stopLossPct: number;
+  timeStopMs: number;
+  allowRebuy: boolean;
+  lotScaleOnWin: boolean;
+}
+export const PROFILE_PARAMS: Record<OpportunityProfile, ProfileParams> = {
+  frenetico: { takeProfitPct: 3, stopLossPct: 4, timeStopMs: 90_000, allowRebuy: true, lotScaleOnWin: true },
+  oscilante: { takeProfitPct: 2.5, stopLossPct: 3.5, timeStopMs: 150_000, allowRebuy: false, lotScaleOnWin: false },
+  calmo: { takeProfitPct: 2, stopLossPct: 3, timeStopMs: 240_000, allowRebuy: false, lotScaleOnWin: false },
+};
+export function classifyProfile(m: {
+  amplitudePct: number; range10Pct: number; vol10Usd: number;
+}): OpportunityProfile {
+  if ((m.amplitudePct >= 15 || m.range10Pct >= 80) && m.vol10Usd >= 25_000)
+    return "frenetico";
+  if (m.amplitudePct >= 6) return "oscilante";
+  return "calmo";
 }
