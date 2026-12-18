@@ -38,6 +38,7 @@ import {
   effectiveFeeFloorPct,
   formatAutoSummary,
   formatGridSummary,
+  effectiveTokenDecimals,
   roundUsd,
   setPoolAddress,
 } from "./config.js";
@@ -88,6 +89,7 @@ import {
   inventoryClaimedRaw,
 } from "./risk/external-inventory.js";
 import { checkSellBreakeven, tokensToRaw } from "./risk/breakeven.js";
+import { screenMintBeforeTrading } from "./risk/mint-screen.js";
 import { roundTripPnl, simulatePaperFill } from "./execution/paper.js";
 import {
   executeLiveSwap,
@@ -1151,11 +1153,16 @@ async function quoteSellAllSol(
         amountSource,
       };
     }
-    const solOut = lamportsToSol(q.outAmount || "0");
+    // Mínimo garantido, não o esperado (fallback = outAmount no parser).
+    const guaranteedRaw =
+      q.otherAmountThreshold && q.otherAmountThreshold !== "0"
+        ? q.otherAmountThreshold
+        : q.outAmount;
+    const solOut = lamportsToSol(guaranteedRaw || "0");
     return {
       ok: solOut > 0,
       solOut,
-      detail: `jupiter sell-all ≈ ${solOut.toFixed(6)} SOL impact=${q.priceImpactPct}% raw=${raw} src=${amountSource}`,
+      detail: `jupiter sell-all garantido≈${solOut.toFixed(6)} SOL (esperado ${lamportsToSol(q.outAmount || "0").toFixed(6)}) impact=${q.priceImpactPct.toFixed(3)}% raw=${raw} src=${amountSource}`,
       tokenAmountRaw: raw,
       amountSource,
     };
@@ -1202,6 +1209,9 @@ function rollNextAutoTargets(): void {
 async function maybeAddFirstLegAtaRent(tag: string): Promise<void> {
   if (!isAutoStrategy()) return;
   if (ataRentInCostSol > 0) return; // já na op
+  // Fill com deltas reais já inclui rent+fees no costSol — não duplicar.
+  const lastEntry = inventory.slices[inventory.slices.length - 1]?.entry;
+  if (lastEntry?.costSolIncludesFeesAndRent) return;
   if (!isLiveExec() || usesSimulatedSolWallet()) return;
   if (!hasPrivateKeyConfigured()) return;
   try {
@@ -1364,8 +1374,7 @@ async function probeBuyFillUsd(
       solPriceUsd: appConfig.solPriceUsd,
     });
     if (!q.ok) return null;
-    const decimals = Number(process.env.TOKEN_DECIMALS ?? 6);
-    const scale = 10 ** (Number.isFinite(decimals) ? decimals : 6);
+    const scale = 10 ** effectiveTokenDecimals();
     const tokens = Number(BigInt(q.outAmount || "0")) / scale;
     if (!(tokens > 0)) return null;
     return notionalUsd / tokens;
@@ -1888,8 +1897,16 @@ async function sellAllAuto(
 
   // Gate no quote fresco de CADA attempt (retry inclusivo) — evita SICLA:
   // confirm só no attempt 3 com solOut < custo após quote pré-send ok.
-  const swapMarginGate: LivePreSendGate = ({ attempt, outAmount }) => {
-    const solOut = lamportsToSol(outAmount);
+  const swapMarginGate: LivePreSendGate = ({
+    attempt,
+    outAmount,
+    otherAmountThreshold,
+  }) => {
+    const solOut = lamportsToSol(
+      otherAmountThreshold && otherAmountThreshold !== "0"
+        ? otherAmountThreshold
+        : outAmount
+    );
     const retryGate = autoSellRetryMarginGate(solOut, costAtSell, attempt);
     if (!retryGate.ok) {
       return { ok: false, detail: retryGate.detail };
@@ -2598,7 +2615,9 @@ function tickFallbackWhileHolding(midErr: unknown): MarketTick | null {
         `src=${lastTick.source} px=${lastTick.priceUsd.toExponential(4)} ` +
         `(sell gate = Jupiter)`
     );
-    return { ...lastTick, ts: Date.now() };
+    // NÃO re-carimbar: ts original + stale/liquidez desconhecida.
+    // Kill de liquidez não usa dado velho; compras ficam bloqueadas.
+    return { ...lastTick, stale: true, liquidityKnown: false };
   }
   const top = lastSlice(inventory);
   const px = top?.buyPriceUsd ?? 0;
@@ -2608,9 +2627,11 @@ function tickFallbackWhileHolding(midErr: unknown): MarketTick | null {
       `fallback fill L${top!.level} px=${px.toExponential(4)} (sell gate = Jupiter)`
   );
   return {
-    ts: Date.now(),
+    ts: lastTick?.ts ?? 0,
+    stale: true,
     priceUsd: px,
     liquidityUsd: 0,
+    liquidityKnown: false,
     quoteReserveSol: null,
     volumeH1Usd: null,
     pairAddress: appConfig.poolAddress || null,
@@ -2659,7 +2680,22 @@ async function onTick(): Promise<void> {
         source: tick.source,
       });
     }
-    lastTick = tick;
+    // Liquidez desconhecida ou tick velho = degradado p/ COMPRA
+    // (sell/hold seguem; gate de venda é quote Jupiter fresco).
+    if (
+      !midDegraded &&
+      (tick.liquidityKnown === false ||
+        tick.stale ||
+        Date.now() - tick.ts > appConfig.tickMaxAgeMs)
+    ) {
+      midDegraded = true;
+      if (pollCount === 0 || pollCount % 5 === 0) {
+        log(
+          `[feed] tick sem liquidez confiável/stale (src=${tick.source} liqKnown=${tick.liquidityKnown} idade=${Date.now() - tick.ts}ms) — compras bloqueadas, sell/hold ok`
+        );
+      }
+    }
+    if (!tick.stale) lastTick = tick;
     pollCount += 1;
     if (!midDegraded) {
       pushLiqSample(liqHistory, tick);
@@ -2769,6 +2805,8 @@ async function main(): Promise<void> {
 
   try {
     await ensurePoolResolved();
+    // Triagem anti-honeypot + decimals reais + round-trip (live) antes de comprar.
+    await screenMintBeforeTrading(log);
   } catch (err) {
     log(`[boot] pool resolve FALHOU: ${String(err)}`);
     appendEvent(paths, {

@@ -1,6 +1,6 @@
 import { appConfig } from "../config.js";
 import type { MarketTick } from "../types.js";
-import { withRetry } from "./http-retry.js";
+import { fetchWithTimeout, withRetry } from "./http-retry.js";
 
 const BASE = "https://api.geckoterminal.com/api/v2";
 const SOL_MINT = "So11111111111111111111111111111111111111112";
@@ -120,7 +120,7 @@ export async function fetchGeckoTerminalTick(
   return withRetry(
     async () => {
       const url = `${BASE}/networks/solana/pools/${pool}?include=base_token,quote_token`;
-      const res = await fetch(url, {
+      const res = await fetchWithTimeout(url, {
         headers: { accept: "application/json" },
       });
       if (!res.ok) {
@@ -151,6 +151,7 @@ export async function fetchGeckoTerminalTick(
         ts: Date.now(),
         priceUsd,
         liquidityUsd: Number.isFinite(liquidityUsd) ? liquidityUsd : 0,
+        liquidityKnown: Number.isFinite(liquidityUsd) && liquidityUsd > 0,
         quoteReserveSol: Number.isFinite(quoteReserveSol)
           ? quoteReserveSol
           : null,
@@ -170,7 +171,7 @@ export async function fetchGeckoTokenTick(
   return withRetry(
     async () => {
       const url = `${BASE}/networks/solana/tokens/${mint}`;
-      const res = await fetch(url, {
+      const res = await fetchWithTimeout(url, {
         headers: { accept: "application/json" },
       });
       if (!res.ok) {
@@ -196,6 +197,7 @@ export async function fetchGeckoTokenTick(
         ts: Date.now(),
         priceUsd,
         liquidityUsd: Number.isFinite(liquidityUsd) ? liquidityUsd : 0,
+        liquidityKnown: Number.isFinite(liquidityUsd) && liquidityUsd > 0,
         quoteReserveSol: null,
         volumeH1Usd: null,
         pairAddress: appConfig.poolAddress || null,

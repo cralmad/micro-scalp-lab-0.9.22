@@ -394,6 +394,30 @@ export const appConfig = {
   maxLossesStreak: num("MAX_LOSSES_STREAK", 3),
   maxImpactPct: num("MAX_IMPACT_PCT", 1.0),
   maxSlippageBps: num("MAX_SLIPPAGE_BPS", 100),
+  /** Deadline de fetch externo (ms). */
+  httpTimeoutMs: Math.max(100, Math.floor(num("HTTP_TIMEOUT_MS", 8_000))),
+  /** Idade máxima de tick p/ comprar (ms); acima = stale, só sell/hold. */
+  tickMaxAgeMs: Math.max(1_000, Math.floor(num("TICK_MAX_AGE_MS", 15_000))),
+  /**
+   * Decimals reais do mint (triagem RPC no boot). null = ainda não inspecionado;
+   * TOKEN_DECIMALS do env é só fallback manual.
+   */
+  tokenDecimals: (() => {
+    const v = raw("TOKEN_DECIMALS");
+    if (v === undefined) return null;
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 0 && n <= 18 ? n : null;
+  })() as number | null,
+  /** Override explícito p/ mint com freeze/permanent-delegate/transfer-hook/frozen. */
+  allowRiskyMint: bool("ALLOW_RISKY_MINT", false),
+  /** Perda máx. estimada no round-trip Jupiter antes da 1ª compra live (%). */
+  roundTripMaxLossPct: Math.max(0, num("ROUND_TRIP_MAX_LOSS_PCT", 10)),
+  /** Desliga round-trip pré-compra live (não recomendado). */
+  skipRoundTripCheck: bool("SKIP_ROUND_TRIP_CHECK", false),
+  /** Permite host Jupiter fora da allowlist HTTPS (não recomendado). */
+  allowUntrustedJupiterHost: bool("ALLOW_UNTRUSTED_JUPITER_HOST", false),
+  /** Emergência: pula simulateTransaction antes do send live (não recomendado). */
+  skipTxSimulation: bool("SKIP_TX_SIMULATION", false),
   /** Kill se RPC sem OK há mais que este (ms). Default 60s. */
   rpcStaleMs: num("RPC_STALE_MS", 60_000),
   /**
@@ -676,6 +700,22 @@ export function setPoolAddress(pool: string, opts: { auto?: boolean } = {}): voi
   const p = (pool || "").trim();
   appConfig.poolAddress = p;
   appConfig.poolResolvedAuto = !!opts.auto && !!p;
+}
+
+/** Registra decimals reais lidos do mint (triagem RPC) p/ todo o processo. */
+export function setTokenDecimals(decimals: number): void {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) {
+    throw new Error(`token decimals inválido: ${decimals}`);
+  }
+  appConfig.tokenDecimals = decimals;
+  process.env.TOKEN_DECIMALS = String(decimals);
+}
+
+/** Decimals efetivos: RPC (boot) > TOKEN_DECIMALS env > 6 (legado). */
+export function effectiveTokenDecimals(): number {
+  if (appConfig.tokenDecimals !== null) return appConfig.tokenDecimals;
+  const n = Number(process.env.TOKEN_DECIMALS ?? 6);
+  return Number.isInteger(n) && n >= 0 && n <= 18 ? n : 6;
 }
 
 /** Valida modo no boot. Paper default; live exige Helius (+ key ou dry-run). */

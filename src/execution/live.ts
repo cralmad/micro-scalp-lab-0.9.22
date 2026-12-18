@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { appConfig } from "../config.js";
+import { appConfig, effectiveTokenDecimals } from "../config.js";
 import type { PaperFill, Side } from "../types.js";
 import {
   buildJupiterSwap,
@@ -17,9 +17,11 @@ import {
 import {
   cappedJitoTipLamports,
   confirmSignatureStatus,
+  fetchTxDeltas,
   getMintBalanceRaw,
   heliusConnection,
   sendWithTip,
+  type TxDeltas,
 } from "./sender.js";
 import {
   annotateJupiterError,
@@ -48,6 +50,8 @@ export type LivePreSendGate = (info: {
   side: Side;
   inAmount: string;
   outAmount: string;
+  /** Mínimo garantido — gates de lucro devem usar este, não outAmount. */
+  otherAmountThreshold: string;
   priceImpactPct: number;
 }) => { ok: true } | { ok: false; detail: string };
 
@@ -83,7 +87,7 @@ export interface LiveExecResult {
 }
 
 function decimals(): number {
-  return Number(process.env.TOKEN_DECIMALS ?? 6);
+  return effectiveTokenDecimals();
 }
 
 function solPriceUsd(): number {
@@ -222,20 +226,38 @@ function buildFill(opts: {
   quoteOut: string;
   signature?: string;
   dryRun: boolean;
+  /** Deltas reais pós-confirmação (fee/ΔSOL/Δmint) — fonte da verdade. */
+  deltas?: TxDeltas | null;
+  /**
+   * Fallback sem meta: fee conhecida/estimada (base 5000 + tip +
+   * prioritizationFeeLamports reportado). NUNCA fee venue modelada:
+   * outAmount Jupiter já é líquido de fee de AMM (dupla contagem antiga).
+   */
+  knownFeeLamports?: number;
 }): PaperFill {
-  const feePct = appConfig.venueFeePct / 100;
+  const solPx = solPriceUsd();
+  const feeLamports =
+    opts.deltas?.feeLamports ?? Math.max(0, opts.knownFeeLamports ?? 5_000);
+  const feeSol = feeLamports / 10 ** appConfig.solDecimals;
+  const feeUsd = feeSol * solPx;
 
   if (opts.side === "buy") {
-    const outRaw = BigInt(opts.quoteOut);
-    const tokens = Number(outRaw) / 10 ** decimals();
-    const fillUsd =
-      tokens > 0 ? opts.notionalUsd / tokens : opts.midUsd;
-    const feeUsd = opts.notionalUsd * feePct;
+    const actualRaw =
+      opts.deltas && opts.deltas.tokenDeltaRaw > 0n
+        ? opts.deltas.tokenDeltaRaw.toString()
+        : opts.quoteOut;
+    const tokens = Number(BigInt(actualRaw)) / 10 ** decimals();
     const inLamports = Number(opts.quoteIn);
-    const costSol =
+    const quoteInSol =
       Number.isFinite(inLamports) && inLamports > 0
         ? inLamports / 10 ** appConfig.solDecimals
-        : opts.notionalUsd / solPriceUsd();
+        : opts.notionalUsd / solPx;
+    // ΔSOL real inclui swap + fee + priority/tip + rent ATA da tx.
+    const costSol =
+      opts.deltas && opts.deltas.solDeltaLamports < 0
+        ? -opts.deltas.solDeltaLamports / 10 ** appConfig.solDecimals
+        : quoteInSol + feeSol;
+    const fillUsd = tokens > 0 ? (costSol * solPx) / tokens : opts.midUsd;
     return {
       id: randomUUID(),
       ts: Date.now(),
@@ -243,25 +265,39 @@ function buildFill(opts: {
       midUsd: opts.midUsd,
       fillUsd,
       notionalUsd: opts.notionalUsd,
-      feePct,
+      feePct: opts.notionalUsd > 0 ? feeUsd / opts.notionalUsd : 0,
       feeUsd,
       slipPct: 0,
       tokens,
-      tokensRaw: opts.quoteOut,
+      tokensRaw: actualRaw,
       costSol,
+      costSolIncludesFeesAndRent: !!opts.deltas,
+      networkFeeLamports: feeLamports,
       reason: opts.reason,
       signature: opts.signature,
       mode: opts.dryRun ? "shadow" : "live",
     };
   }
 
-  const inRaw = BigInt(opts.tokensRaw ?? opts.quoteIn);
+  const actualInRaw =
+    opts.deltas && opts.deltas.tokenDeltaRaw < 0n
+      ? (-opts.deltas.tokenDeltaRaw).toString()
+      : (opts.tokensRaw ?? opts.quoteIn);
+  const inRaw = BigInt(actualInRaw);
   const tokens = Number(inRaw) / 10 ** decimals();
-  const outLamports = Number(opts.quoteOut);
-  const outSol = outLamports / 10 ** appConfig.solDecimals;
-  const notional = outSol * solPriceUsd();
-  const fillUsd = tokens > 0 ? notional / tokens : opts.midUsd;
-  const feeUsd = notional * feePct;
+  const quoteOutSol =
+    Number(opts.quoteOut) / 10 ** appConfig.solDecimals;
+  // Bruto = ΔSOL + fee; líquido recebido = ΔSOL (já desconta fee da tx).
+  const grossSol =
+    opts.deltas && opts.deltas.solDeltaLamports + feeLamports > 0
+      ? (opts.deltas.solDeltaLamports + feeLamports) /
+        10 ** appConfig.solDecimals
+      : quoteOutSol;
+  const netSol = opts.deltas
+    ? opts.deltas.solDeltaLamports / 10 ** appConfig.solDecimals
+    : grossSol - feeSol;
+  const notional = grossSol * solPx;
+  const fillUsd = tokens > 0 ? (netSol * solPx) / tokens : opts.midUsd;
   return {
     id: randomUUID(),
     ts: Date.now(),
@@ -269,16 +305,38 @@ function buildFill(opts: {
     midUsd: opts.midUsd,
     fillUsd,
     notionalUsd: notional,
-    feePct,
+    feePct: notional > 0 ? feeUsd / notional : 0,
     feeUsd,
     slipPct: 0,
     tokens,
     tokensRaw: inRaw.toString(),
-    costSol: outSol,
+    costSol: netSol,
+    costSolIncludesFeesAndRent: !!opts.deltas,
+    networkFeeLamports: feeLamports,
     reason: opts.reason,
     signature: opts.signature,
     mode: opts.dryRun ? "shadow" : "live",
   };
+}
+
+/** buildFill buscando deltas reais da sig (best effort) p/ caminhos inferidos. */
+async function buildFillWithDeltas(
+  opts: Parameters<typeof buildFill>[0] & { ownerBase58: string }
+): Promise<PaperFill> {
+  let deltas: TxDeltas | null = opts.deltas ?? null;
+  if (!deltas && opts.signature && !opts.dryRun) {
+    try {
+      deltas = await fetchTxDeltas(
+        heliusConnection(),
+        opts.signature,
+        opts.ownerBase58,
+        appConfig.mint
+      );
+    } catch {
+      deltas = null;
+    }
+  }
+  return buildFill({ ...opts, deltas });
 }
 
 /**
@@ -678,6 +736,7 @@ export async function executeLiveSwap(opts: {
         side: opts.side,
         inAmount: quote.inAmount,
         outAmount: quote.outAmount,
+        otherAmountThreshold: quote.otherAmountThreshold,
         priceImpactPct: quote.priceImpactPct,
       });
       if (!gate.ok) {
@@ -762,7 +821,10 @@ export async function executeLiveSwap(opts: {
       swapTransactionBase64: built.swapTransactionBase64,
       lastValidBlockHeight: built.lastValidBlockHeight,
       dryRun,
+      expectedFeePayer: userPublicKey,
     });
+    const knownFeeLamports =
+      5_000 + tip + Math.max(0, built.prioritizationFeeLamports ?? 0);
 
     if (sent.signature) lastSig = sent.signature;
 
@@ -777,6 +839,8 @@ export async function executeLiveSwap(opts: {
         quoteOut: quote.outAmount,
         signature: sent.signature,
         dryRun: !!sent.dryRun || dryRun,
+        deltas: sent.deltas ?? null,
+        knownFeeLamports,
       });
       if (sent.signature) {
         console.log(
@@ -817,7 +881,7 @@ export async function executeLiveSwap(opts: {
         );
 
         if (opts.side === "sell" && resolved.resolved === "sold") {
-          const fill = buildFill({
+          const fill = await buildFillWithDeltas({
             side: opts.side,
             midUsd: opts.midUsd,
             notionalUsd: opts.notionalUsd,
@@ -827,6 +891,7 @@ export async function executeLiveSwap(opts: {
             quoteOut: quote.outAmount,
             signature: sent.signature,
             dryRun: false,
+            ownerBase58: userPublicKey,
           });
           console.log(
             `[live] sell OK via sig/ATA (${resolved.detail}) sig=${sent.signature ?? "(n/a)"}`
@@ -861,7 +926,7 @@ export async function executeLiveSwap(opts: {
           ) {
             outRaw = resolved.balAfter.toString();
           }
-          const fill = buildFill({
+          const fill = await buildFillWithDeltas({
             side: opts.side,
             midUsd: opts.midUsd,
             notionalUsd: opts.notionalUsd,
@@ -870,6 +935,7 @@ export async function executeLiveSwap(opts: {
             quoteOut: outRaw,
             signature: sent.signature,
             dryRun: false,
+            ownerBase58: userPublicKey,
           });
           console.log(
             `[live] buy OK via sig/ATA (${resolved.detail}) sig=${sent.signature ?? "(n/a)"} outRaw=${outRaw}`
@@ -1022,7 +1088,8 @@ export async function executeLiveSwap(opts: {
         ) {
           outRaw = (late.balAfter - balBefore).toString();
         }
-        const fill = buildFill({
+        const fill = await buildFillWithDeltas({
+          ownerBase58: userPublicKey,
           side: opts.side,
           midUsd: opts.midUsd,
           notionalUsd: opts.notionalUsd,

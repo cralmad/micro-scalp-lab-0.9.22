@@ -2,14 +2,14 @@
  * Smoke unitário do wrapper sql.js (sem browser / sem UI server).
  * Uso: npm run smoke:db
  */
-import { existsSync, unlinkSync, mkdirSync } from "node:fs";
+import { existsSync, unlinkSync, mkdirSync, writeFileSync, utimesSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DB_PATH = resolve(ROOT, "data", "lab-db-smoke.sqlite");
 
-for (const p of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
+for (const p of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`, `${DB_PATH}.bak`, `${DB_PATH}.lock`]) {
   if (existsSync(p)) unlinkSync(p);
 }
 mkdirSync(dirname(DB_PATH), { recursive: true });
@@ -74,4 +74,58 @@ const again = db2.prepare(`SELECT status FROM sessions WHERE id = ?`).get(
 db2.close();
 if (again?.status !== "running") throw new Error("reload falhou");
 
-console.log("smoke:db OK", { path: DB_PATH, sessions: sessions.c });
+// --- P0 persistência: backup, rollback sem persistir, close sem sobrescrever,
+// lock fresco bloqueia (timeout), lock stale é removido, sem temp residual.
+const assert = (await import("node:assert/strict")).default;
+assert.ok(existsSync(`${DB_PATH}.bak`), ".bak da versão anterior deve existir");
+assert.equal(
+  readdirSync(dirname(DB_PATH)).filter((f) => f.includes(".tmp-")).length,
+  0,
+  "sem arquivo temp residual (rename atômico)"
+);
+
+const dbA = SqlJsFileDb.open(DB_PATH);
+const beforeRollback = readFileSync(DB_PATH);
+assert.throws(() =>
+  dbA.transaction(() => {
+    dbA.prepare(`UPDATE config SET value = 'ROLLBACK' WHERE key = 'MODE'`).run();
+    throw new Error("boom");
+  })()
+);
+assert.ok(
+  readFileSync(DB_PATH).equals(beforeRollback),
+  "rollback não persiste (arquivo intacto)"
+);
+assert.equal(
+  dbA.prepare(`SELECT value FROM config WHERE key = 'MODE'`).get()?.value,
+  "paper"
+);
+
+// Close sem dirty não sobrescreve escrita de outro processo/instância.
+const dbB = SqlJsFileDb.open(DB_PATH);
+dbB.prepare(`UPDATE config SET value = 'live' WHERE key = 'MODE'`).run();
+dbA.close(); // snapshot velho, sem dirty
+const dbC = SqlJsFileDb.open(DB_PATH);
+assert.equal(
+  dbC.prepare(`SELECT value FROM config WHERE key = 'MODE'`).get()?.value,
+  "live",
+  "close sem dirty preserva escrita externa"
+);
+
+// Lock fresco de outro processo: persist estoura timeout curto.
+process.env.SQLJS_LOCK_TIMEOUT_MS = "200";
+writeFileSync(`${DB_PATH}.lock`, "999999:fake-owner");
+assert.throws(
+  () => dbC.prepare(`UPDATE config SET value = 'paper' WHERE key = 'MODE'`).run(),
+  /timeout aguardando lock/
+);
+// Lock stale (mtime velho) é removido e a escrita passa.
+const old = new Date(Date.now() - 120_000);
+utimesSync(`${DB_PATH}.lock`, old, old);
+process.env.SQLJS_LOCK_STALE_MS = "30000";
+dbC.prepare(`UPDATE config SET value = 'paper' WHERE key = 'MODE'`).run();
+assert.equal(existsSync(`${DB_PATH}.lock`), false, "lock liberado após persist");
+dbB.close();
+dbC.close();
+
+console.log("smoke:db OK", { path: DB_PATH, sessions: sessions.c, p0Persistence: true });

@@ -1,6 +1,6 @@
 import { appConfig } from "../config.js";
 import type { MarketTick } from "../types.js";
-import { withRetry } from "./http-retry.js";
+import { fetchWithTimeout, withRetry } from "./http-retry.js";
 
 /**
  * Jupiter Price API v3 (público / free) — mid USD + liq aproximada.
@@ -28,7 +28,7 @@ export async function fetchJupiterPriceTick(
       for (const base of ENDPOINTS) {
         const url = `${base}?ids=${encodeURIComponent(mint)}`;
         try {
-          const res = await fetch(url, {
+          const res = await fetchWithTimeout(url, {
             headers: { accept: "application/json" },
           });
           if (!res.ok) {
@@ -53,6 +53,7 @@ export async function fetchJupiterPriceTick(
             ts: Date.now(),
             priceUsd,
             liquidityUsd: Number.isFinite(liq) ? liq : 0,
+            liquidityKnown: Number.isFinite(liq) && liq > 0,
             quoteReserveSol: null,
             volumeH1Usd: null,
             pairAddress: appConfig.poolAddress || null,

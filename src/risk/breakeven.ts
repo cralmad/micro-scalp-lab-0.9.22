@@ -9,7 +9,7 @@
  * NÃO passa por este gate — pode vender com prejuízo.
  */
 
-import { appConfig } from "../config.js";
+import { appConfig, effectiveTokenDecimals } from "../config.js";
 import { fetchJupiterQuote } from "../market/jupiter-quote.js";
 import type { InventorySlice } from "../types.js";
 
@@ -31,8 +31,7 @@ export interface BreakevenCheck {
 }
 
 function tokenDecimals(): number {
-  const n = Number(process.env.TOKEN_DECIMALS ?? 6);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 6;
+  return effectiveTokenDecimals();
 }
 
 /** Converte tokens human → raw bigint string (paper sem tokensRaw). */
@@ -137,7 +136,14 @@ export async function checkSellBreakeven(
     };
   }
 
-  const outLamports = Number(q.outAmount);
+  // Gate pelo MÍNIMO garantido (otherAmountThreshold), não pelo esperado:
+  // o slippage tolerado não pode consumir a margem e virar prejuízo.
+  // Fallback (threshold ausente na Jupiter): parser já devolve outAmount.
+  const guaranteedRaw =
+    q.otherAmountThreshold && q.otherAmountThreshold !== "0"
+      ? q.otherAmountThreshold
+      : q.outAmount;
+  const outLamports = Number(guaranteedRaw);
   const solOut =
     Number.isFinite(outLamports) && outLamports > 0
       ? outLamports / 10 ** appConfig.solDecimals
@@ -156,7 +162,7 @@ export async function checkSellBreakeven(
       minProfitUsd,
       routeLabel: q.routeLabel,
       priceImpactPct: q.priceImpactPct,
-      detail: `HOLD breakeven L${slice.level}: outAmount inválido (${q.outAmount})`,
+      detail: `HOLD breakeven L${slice.level}: mínimo garantido inválido (${guaranteedRaw})`,
     };
   }
 

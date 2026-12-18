@@ -11,6 +11,11 @@
 
 import { appConfig } from "../config.js";
 import type { Side } from "../types.js";
+import { fetchWithTimeout } from "../market/http-retry.js";
+import {
+  parseJupiterQuoteBody,
+  validateJupiterUrl,
+} from "../jupiter-quote-parse.js";
 
 export interface JupiterQuoteFull {
   ok: boolean;
@@ -19,6 +24,11 @@ export interface JupiterQuoteFull {
   quoteResponse?: Record<string, unknown>;
   inAmount: string;
   outAmount: string;
+  /** Mínimo garantido (otherAmountThreshold); fallback = outAmount. */
+  otherAmountThreshold: string;
+  inputMint?: string;
+  outputMint?: string;
+  /** Percentual (2 = 2%), convertido da fração Jupiter. */
   priceImpactPct: number;
   routeLabel: string;
 }
@@ -74,6 +84,7 @@ export async function fetchJupiterQuoteFull(opts: {
         error: "tokenAmountRaw obrigatório no sell",
         inAmount: "0",
         outAmount: "0",
+        otherAmountThreshold: "0",
         priceImpactPct: 0,
         routeLabel: "",
       };
@@ -81,9 +92,30 @@ export async function fetchJupiterQuoteFull(opts: {
     params.set("amount", amt.toString());
   }
 
+  const hostCheck = validateJupiterUrl(appConfig.jupiterQuoteUrl, "quote", {
+    allowUntrustedHost: appConfig.allowUntrustedJupiterHost,
+  });
+  if (!hostCheck.ok) {
+    return {
+      ok: false,
+      error: hostCheck.error,
+      inAmount: "0",
+      outAmount: "0",
+      otherAmountThreshold: "0",
+      priceImpactPct: 0,
+      routeLabel: "",
+    };
+  }
+  const expected = {
+    inputMint: params.get("inputMint") ?? "",
+    outputMint: params.get("outputMint") ?? "",
+    amountRaw: params.get("amount") ?? "0",
+  };
   const url = `${appConfig.jupiterQuoteUrl}?${params.toString()}`;
   try {
-    const res = await fetch(url, { headers: { accept: "application/json" } });
+    const res = await fetchWithTimeout(url, {
+      headers: { accept: "application/json" },
+    });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       return {
@@ -91,35 +123,34 @@ export async function fetchJupiterQuoteFull(opts: {
         error: `Jupiter quote HTTP ${res.status}: ${text.slice(0, 160)}`,
         inAmount: "0",
         outAmount: "0",
+        otherAmountThreshold: "0",
         priceImpactPct: 0,
         routeLabel: "",
       };
     }
-    const body = (await res.json()) as Record<string, unknown> & {
-      inAmount?: string;
-      outAmount?: string;
-      priceImpactPct?: string | number;
-      routePlan?: Array<{ swapInfo?: { label?: string } }>;
-      error?: string;
-    };
-    if (body.error) {
+    const body = (await res.json()) as Record<string, unknown>;
+    const parsed = parseJupiterQuoteBody(body, expected);
+    if (!parsed.ok) {
       return {
         ok: false,
-        error: String(body.error),
+        error: parsed.error ?? "quote inválida",
         inAmount: "0",
         outAmount: "0",
+        otherAmountThreshold: "0",
         priceImpactPct: 0,
         routeLabel: "",
       };
     }
-    const impact = Number(body.priceImpactPct ?? 0);
     return {
       ok: true,
       quoteResponse: body,
-      inAmount: body.inAmount ?? "0",
-      outAmount: body.outAmount ?? "0",
-      priceImpactPct: Number.isFinite(impact) ? impact : 0,
-      routeLabel: routeLabelFrom(body),
+      inAmount: parsed.inAmount,
+      outAmount: parsed.outAmount,
+      otherAmountThreshold: parsed.otherAmountThreshold,
+      inputMint: parsed.inputMint,
+      outputMint: parsed.outputMint,
+      priceImpactPct: parsed.priceImpactPct,
+      routeLabel: parsed.routeLabel,
     };
   } catch (err) {
     return {
@@ -127,6 +158,7 @@ export async function fetchJupiterQuoteFull(opts: {
       error: String(err),
       inAmount: "0",
       outAmount: "0",
+      otherAmountThreshold: "0",
       priceImpactPct: 0,
       routeLabel: "",
     };
@@ -157,6 +189,25 @@ export async function buildJupiterSwap(opts: {
       quote: opts.quote,
     };
   }
+  const swapHostCheck = validateJupiterUrl(appConfig.jupiterSwapUrl, "swap", {
+    allowUntrustedHost: appConfig.allowUntrustedJupiterHost,
+  });
+  if (!swapHostCheck.ok) {
+    return { ok: false, error: swapHostCheck.error, quote: opts.quote };
+  }
+  // Revalida o eco da quote que será enviada ao /swap (anti troca de mint/amount).
+  const echo = parseJupiterQuoteBody(opts.quote.quoteResponse, {
+    inputMint: opts.quote.inputMint ?? "",
+    outputMint: opts.quote.outputMint ?? "",
+    amountRaw: opts.quote.inAmount,
+  });
+  if (!echo.ok) {
+    return {
+      ok: false,
+      error: `quote eco inválido antes do /swap: ${echo.error}`,
+      quote: opts.quote,
+    };
+  }
 
   const body: Record<string, unknown> = {
     quoteResponse: opts.quote.quoteResponse,
@@ -179,7 +230,7 @@ export async function buildJupiterSwap(opts: {
   }
 
   try {
-    const res = await fetch(appConfig.jupiterSwapUrl, {
+    const res = await fetchWithTimeout(appConfig.jupiterSwapUrl, {
       method: "POST",
       headers: {
         "content-type": "application/json",
