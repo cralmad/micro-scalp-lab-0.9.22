@@ -8,7 +8,7 @@ import {
 const cfg = {
   minVol10Usd: 15_000, minTrend10Pct: -5, minDipPct: 5,
   maxDipPct: 45, minScore: 60, strongScore: 75,
-  minBurstVolAccel: 0.8, minBurstBuyPressure: 0.55,
+  minBurstVolAccel: 0.8, minBurstBuyPressure: 0.55, weakBurstMinScore: 65,
 };
 const exitCfg = {
   takeProfitPct: 5.5, stopLossPct: 8, timeStopMs: 12 * 60_000,
@@ -70,9 +70,14 @@ const fadingVol = mk(
 const v6 = evaluateOpportunity(fadingVol, noBurstFlow, cfg);
 assert.equal(v6.pass, false, v6.detail);
 assert.ok(v6.fails.some((f) => f.includes("burst")), v6.detail);
-// Burst via buy pressure sozinha resgata (volAccel fraco, pressão 64%).
+// Burst via buy pressure sozinha não é "burst fraco", mas exige score
+// reforçado ≥65 (calibração LUIGI: stops c/ volAccel ~0, win c/ 2,35x).
 const v7 = evaluateOpportunity(fadingVol, flow, cfg);
-assert.ok(!v7.fails.some((f) => f.includes("burst")), v7.detail);
+assert.ok(!v7.fails.some((f) => f.includes("burst fraco")), v7.detail);
+assert.ok(
+  v7.score >= 65 || v7.fails.some((f) => f.includes("burst só buy pressure")),
+  v7.detail
+);
 
 // Saídas
 const ex = (netPct, peakNetPct, heldMs) =>

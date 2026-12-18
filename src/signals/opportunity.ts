@@ -41,6 +41,8 @@ export interface OpportunityConfig {
   /** Burst mínimo: volAccel1m ≥ isto OU buyPressureM5 ≥ minBurstBuyPressure. */
   minBurstVolAccel: number;
   minBurstBuyPressure: number;
+  /** Score mínimo quando burst é só buy pressure (sem aceleração de volume). */
+  weakBurstMinScore: number;
 }
 
 export interface OpportunityVerdict {
@@ -180,6 +182,14 @@ export function evaluateOpportunity(
   const burstOk =
     (volAccel1m != null && volAccel1m >= cfg.minBurstVolAccel) ||
     (buyPressureM5 != null && buyPressureM5 >= cfg.minBurstBuyPressure);
+  // Calibração 2 (paper LUIGI): buy pressure sozinha pode ser wash/robô;
+  // sem aceleração de volume, exige score reforçado. O win do dia tinha
+  // volAccel 2,35x; os stops rápidos, 0,15x/0,02x.
+  const volumeBurst = volAccel1m != null && volAccel1m >= cfg.minBurstVolAccel;
+  if (burstOk && !volumeBurst && score < cfg.weakBurstMinScore)
+    fails.push(
+      `burst só buy pressure (volAccel=${volAccel1m?.toFixed(2) ?? "—"}x) exige score ≥${cfg.weakBurstMinScore} (atual ${score})`
+    );
   if (!burstOk)
     fails.push(
       `burst fraco: volAccel=${volAccel1m?.toFixed(2) ?? "—"}x < ${cfg.minBurstVolAccel}x e buyPress=${

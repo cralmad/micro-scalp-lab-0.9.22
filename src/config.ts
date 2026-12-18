@@ -393,6 +393,16 @@ export const appConfig = {
     100,
     Math.max(0, num("OPP_POST_STOP_MIN_SCORE", 65))
   ),
+  /** Pós take-profit: cooldown anti chasing pós-win (paper LUIGI T3). */
+  oppTpCooldownMs: Math.max(
+    0,
+    Math.floor(num("OPP_TP_COOLDOWN_MS", 3 * 60_000))
+  ),
+  /** Score mínimo c/ burst só de buy pressure (sem aceleração de volume). */
+  oppWeakBurstMinScore: Math.min(
+    100,
+    Math.max(0, num("OPP_WEAK_BURST_MIN_SCORE", 65))
+  ),
   /** Lote padrão / lote forte (score alto). Teto duro continua AUTO_MAX_SOL. */
   oppBuySol: Math.max(0.001, num("OPP_BUY_SOL", 0.05)),
   oppBuySolStrong: Math.max(0.001, num("OPP_BUY_SOL_STRONG", 0.1)),
@@ -738,6 +748,7 @@ export function formatOpportunitySummary(): string {
     `trailing arma +${c.oppTrailingArmPct}%/−${c.oppTrailingGivebackPp}pp BE arma +${c.oppBreakevenArmPct}% | ` +
     `burst volAccel≥${c.oppMinBurstVolAccel}x ou buyPress≥${Math.round(c.oppMinBurstBuyPressure * 100)}% | ` +
     `pós-stop cooldown ${Math.round(c.oppStopCooldownMs / 60000)}min + score≥${c.oppPostStopMinScore} | ` +
+    `pós-TP cooldown ${Math.round(c.oppTpCooldownMs / 60000)}min | burst fraco score≥${c.oppWeakBurstMinScore} | ` +
     `rebuy=${c.oppAllowRebuy ? "ON" : "OFF"} reentrada≤${Math.round(c.oppReentryWindowMs / 60000)}min | ` +
     `defaults afrouxados: MIN_LIQ=$${c.minLiqUsd} MIN_QUOTE=${c.minQuoteSol}SOL IMPACT≤${c.maxImpactPct}% SLIP=${c.maxSlippageBps}bps`
   );

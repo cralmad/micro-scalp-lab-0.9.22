@@ -230,6 +230,8 @@ let oppPendingExitKind: OpportunityExitKind | null = null;
 let oppLastStopAtMs = 0;
 /** true até a 1ª reentrada pós-stop: exige score ≥ OPP_POST_STOP_MIN_SCORE. */
 let oppPostStopGuard = false;
+/** Timestamp do último take-profit flat (cooldown anti chasing pós-win). */
+let oppLastTpAtMs = 0;
 let oppSolPriceRefreshedAtMs = 0;
 const liqHistory: LiqSample[] = [];
 let lossesStreak = 0;
@@ -2376,6 +2378,7 @@ async function runAutoTick(
           strongScore: appConfig.oppStrongScore,
           minBurstVolAccel: appConfig.oppMinBurstVolAccel,
           minBurstBuyPressure: appConfig.oppMinBurstBuyPressure,
+          weakBurstMinScore: appConfig.oppWeakBurstMinScore,
         });
         const nowMs = Date.now();
         if (nowMs - oppLastSnapshotEventAtMs >= 30_000 || verdict.pass) {
@@ -2416,6 +2419,19 @@ async function runAutoTick(
             }
             return;
           }
+        }
+        // Pós take-profit (paper LUIGI T3: reentrou 4s após TP e tomou
+        // stop em 26s): cooldown duro — pós-win é o momento mais volátil.
+        if (
+          oppLastTpAtMs > 0 &&
+          nowMs - oppLastTpAtMs < appConfig.oppTpCooldownMs
+        ) {
+          if (pollCount % 5 === 0) {
+            log(
+              `OPP cooldown pós-TP: ${Math.ceil((appConfig.oppTpCooldownMs - (nowMs - oppLastTpAtMs)) / 1000)}s restantes — sem chasing pós-win (score ${verdict.score})`
+            );
+          }
+          return;
         }
         // Janela viva de reentrada: expirou → só padrão FORTE reabre.
         const sinceExitMs = lastExitAtMs > 0 ? nowMs - lastExitAtMs : 0;
@@ -2617,6 +2633,12 @@ async function runAutoTick(
         oppPostStopGuard = true;
         log(
           `OPP hard-stop flat: cooldown ${Math.round(appConfig.oppStopCooldownMs / 60000)}min + reentrada só score ≥${appConfig.oppPostStopMinScore}`
+        );
+      }
+      if (isOppStrategy() && oppPendingExitKind === "take_profit") {
+        oppLastTpAtMs = lastExitAtMs;
+        log(
+          `OPP take-profit flat: cooldown ${Math.round(appConfig.oppTpCooldownMs / 60000)}min anti chasing pós-win`
         );
       }
       oppPendingExitKind = null;

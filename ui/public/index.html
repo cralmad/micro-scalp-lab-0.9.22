@@ -121,6 +121,12 @@
           <label data-tip="1ª reentrada após hard stop só com score reforçado.">OPP_POST_STOP_MIN_SCORE — Score mín. pós-stop
             <input name="OPP_POST_STOP_MIN_SCORE" type="number" step="1" title="1ª reentrada após hard stop só com score reforçado." />
           </label>
+          <label data-tip="180000 = 3min sem reentrada após take-profit (anti chasing pós-win).">OPP_TP_COOLDOWN_MS — Cooldown pós-TP (ms)
+            <input name="OPP_TP_COOLDOWN_MS" type="number" step="60000" title="180000 = 3min sem reentrada após take-profit." />
+          </label>
+          <label data-tip="Burst só de buy pressure, sem aceleração de volume, exige score reforçado.">OPP_WEAK_BURST_MIN_SCORE — Score mín. burst fraco
+            <input name="OPP_WEAK_BURST_MIN_SCORE" type="number" step="1" title="Burst só de buy pressure exige score reforçado." />
+          </label>
           <label data-tip="Acima disso usa OPP_BUY_SOL_STRONG.">OPP_STRONG_SCORE — Score forte (lote maior)
             <input name="OPP_STRONG_SCORE" type="number" step="1" title="Acima disso usa OPP_BUY_SOL_STRONG." />
           </label>
