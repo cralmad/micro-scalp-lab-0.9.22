@@ -549,6 +549,10 @@ export function assessRisk(input: {
   jupiterSus?: boolean;
   /** Lote base em SOL (tier médio); demais tiers escalam proporcional. */
   baseLotSol?: number;
+  /** Jupiter audit: concentração top holders % e saldo dev %. */
+  topHoldersPct?: number | null;
+  devBalancePct?: number | null;
+  organicScore?: number | null;
 }): RiskAssessment {
   const factors: string[] = [];
   let score = 0;
@@ -565,6 +569,13 @@ export function assessRisk(input: {
   }
   if (input.profile === "capitulacao") { score += 1; factors.push("capitulacao_faca"); }
   if (input.jupiterSus) { score += 3; factors.push("jupiter_sus_suplantador"); }
+  // Concentração = risco de dump/drenagem coordenada: regula lote/tempo,
+  // não exclui (Adriano: continuar nas oportunidades, gerenciar perfil).
+  if (input.topHoldersPct != null && input.topHoldersPct > 40) { score += 3; factors.push(`top_holders_${Math.round(input.topHoldersPct)}pct`); }
+  else if (input.topHoldersPct != null && input.topHoldersPct > 25) { score += 2; factors.push(`top_holders_${Math.round(input.topHoldersPct)}pct`); }
+  if (input.devBalancePct != null && input.devBalancePct > 10) { score += 2; factors.push(`dev_${Math.round(input.devBalancePct)}pct`); }
+  else if (input.devBalancePct != null && input.devBalancePct > 5) { score += 1; factors.push(`dev_${Math.round(input.devBalancePct)}pct`); }
+  if (input.organicScore != null && input.organicScore < 30) { score += 1; factors.push("organic_baixo"); }
   const tier = score <= 1 ? "baixo" : score <= 3 ? "medio" : score <= 5 ? "alto" : "extremo";
   const base = input.baseLotSol && input.baseLotSol > 0 ? input.baseLotSol : 0.10;
   const table = {

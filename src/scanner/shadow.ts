@@ -699,10 +699,14 @@ export async function runScannerShadow(
     });
     const auth = await mintAuthorities(token.mint);
     let jupiterSus = false;
+    let topHoldersPct: number | null = null, devBalancePct: number | null = null, organicScore: number | null = null;
     try {
       const r = await fetch(`https://lite-api.jup.ag/tokens/v2/search?query=${token.mint}`, { signal: AbortSignal.timeout(4_000) });
       const j: any = await r.json();
       jupiterSus = j?.[0]?.audit?.isSus === true;
+      topHoldersPct = j?.[0]?.audit?.topHoldersPercentage ?? null;
+      devBalancePct = j?.[0]?.audit?.devBalancePercentage ?? null;
+      organicScore = j?.[0]?.organicScore ?? null;
     } catch { /* sem Jupiter, risco segue pelos outros fatores */ }
     // Suplantador é ratoeira sem saída (Adriano): fator de ELIMINAÇÃO,
     // exceção à regra de regular sem excluir.
@@ -716,7 +720,7 @@ export async function runScannerShadow(
     const risk = assessRisk({
       mintAuthorityActive: auth.mint, freezeAuthorityActive: auth.freeze,
       liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
-      amplitudePct: verdict.metrics.amplitudePct, profile: signalProfile, jupiterSus, baseLotSol: cfg.baseLotSol,
+      amplitudePct: verdict.metrics.amplitudePct, profile: signalProfile, jupiterSus, baseLotSol: cfg.baseLotSol, topHoldersPct, devBalancePct, organicScore,
     });
     // TP/SL por perfil da oportunidade (Adriano): fluxo paga TP curto
     // repetido; nascimento precisa TP largo p/ movimento grande e SL
