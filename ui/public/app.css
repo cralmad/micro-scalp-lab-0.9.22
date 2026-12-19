@@ -10,3 +10,5 @@ body{font-family:system-ui;margin:2rem auto;max-width:1100px;padding:0 1rem}butt
 .mono{font-family:monospace;font-size:.8em;word-break:break-all}
 details{margin:.75rem 0}summary{cursor:pointer;font-weight:700}
 table{border-collapse:collapse;width:100%}td,th{padding:.25rem .5rem;text-align:left;border-bottom:1px solid #8883}
+
+.w6{width:7rem}
