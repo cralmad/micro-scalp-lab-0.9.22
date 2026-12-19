@@ -1,7 +1,19 @@
 
 const $=id=>document.getElementById(id);
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function post(u,b){const r=await fetch(u,{method:"POST",headers:{"content-type":"application/json","x-csrf-token":"1"},body:JSON.stringify(b||{})});const j=await r.json();$("ctl").textContent=j.ok?"OK: "+JSON.stringify(j):"Erro: "+j.error;tick();}
+// Rede interna: abra uma vez com ?token=<UI_TOKEN>; guarda no navegador,
+// limpa a URL e manda X-UI-Token em toda chamada /api.
+let uiToken=localStorage.getItem("uiToken")||"";
+const qsToken=new URLSearchParams(location.search).get("token");
+if(qsToken){uiToken=qsToken;localStorage.setItem("uiToken",qsToken);history.replaceState(null,"",location.pathname);}
+let tokenPrompted=false;
+function authHeaders(extra){const h={...(extra||{})};if(uiToken)h["x-ui-token"]=uiToken;return h;}
+async function apiFetch(u,opts){let r=await fetch(u,{...(opts||{}),headers:authHeaders(opts&&opts.headers)});
+if(r.status===401&&!tokenPrompted){tokenPrompted=true;const t=prompt("UI_TOKEN (acesso pela rede interna):");
+if(t){uiToken=t.trim();localStorage.setItem("uiToken",uiToken);tokenPrompted=false;
+r=await fetch(u,{...(opts||{}),headers:authHeaders(opts&&opts.headers)});}}
+return r;}
+async function post(u,b){const r=await apiFetch(u,{method:"POST",headers:{"content-type":"application/json","x-csrf-token":"1"},body:JSON.stringify(b||{})});const j=await r.json();$("ctl").textContent=j.ok?"OK: "+JSON.stringify(j):"Erro: "+j.error;tick();}
 function cfg(){const minutes=Number($("minutes").value),endPolicy=$("endPolicy").value;
 if(!minutes||minutes<1||minutes>240){$("ctl").textContent="Erro: informe o tempo da rodada em minutos (1 a 240).";return null;}
 if(!endPolicy){$("ctl").textContent="Erro: escolha o que fazer ao fim do tempo.";return null;}
@@ -13,7 +25,7 @@ const fmt=(n,d=2)=>n==null?"—":Number(n).toLocaleString("pt-BR",{maximumFracti
 const cls=n=>n>=0?"pos":"neg";
 async function tick(){
   try{
-    const r=await fetch("/api/scanner/state"); const {state:s}=await r.json();
+    const r=await apiFetch("/api/scanner/state"); const {state:s}=await r.json();
     if(!s){$("meta").textContent="Nenhuma rodada registrada. Rode: npm run scanner:shadow -- --duration-ms 1800000 --watchlist 12 --paper";return;}
     const stale=(Date.now()-new Date(s.updatedAt).getTime())>15000;
     $("badges").innerHTML=

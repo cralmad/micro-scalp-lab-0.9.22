@@ -104,8 +104,17 @@ export function authorizeUiRequest(
     return { ok: false, status: 403, error: "Host ausente/inválido" };
   }
   const bind = opts.bindHost.trim().toLowerCase();
+  // Bind wildcard (0.0.0.0/::, rede interna): o Host chega como o IP LAN da
+  // máquina (ex.: 192.168.0.10), nunca como "0.0.0.0". Aceita Host que seja
+  // IP literal; domínio continua recusado (anti DNS-rebinding) e /api segue
+  // exigindo UI_TOKEN, obrigatório nesse bind (validateBind).
+  const wildcardBind = bind === "0.0.0.0" || bind === "::" || bind === "[::]";
+  const hostIsIpLiteral =
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(hostName) || hostName.startsWith("[");
   const hostAllowed =
-    isLoopbackHost(hostName) || hostName === bind;
+    isLoopbackHost(hostName) ||
+    hostName === bind ||
+    (wildcardBind && hostIsIpLiteral);
   if (!hostAllowed) {
     return {
       ok: false,
