@@ -575,8 +575,9 @@ export function assessRisk(input: {
   else if (input.topHoldersPct != null && input.topHoldersPct > 25) { score += 2; factors.push(`top_holders_${Math.round(input.topHoldersPct)}pct`); }
   if (input.devBalancePct != null && input.devBalancePct > 10) { score += 2; factors.push(`dev_${Math.round(input.devBalancePct)}pct`); }
   else if (input.devBalancePct != null && input.devBalancePct > 5) { score += 1; factors.push(`dev_${Math.round(input.devBalancePct)}pct`); }
-  if (input.organicScore != null && input.organicScore < 30) { score += 1; factors.push("organic_baixo"); }
-  const tier = score <= 1 ? "baixo" : score <= 3 ? "medio" : score <= 5 ? "alto" : "extremo";
+  if (input.organicScore != null && input.organicScore < 10) { score += 2; factors.push("organic_zero_wash"); }
+  else if (input.organicScore != null && input.organicScore < 30) { score += 1; factors.push("organic_baixo"); }
+  const tier = score <= 0 ? "baixo" : score <= 2 ? "medio" : score <= 4 ? "alto" : "extremo";
   const base = input.baseLotSol && input.baseLotSol > 0 ? input.baseLotSol : 0.10;
   const table = {
     baixo:   { lotSol: base * 1.5, maxExposureMin: 15, slMultiplier: 1,    reentryCooldownMin: 2 },
