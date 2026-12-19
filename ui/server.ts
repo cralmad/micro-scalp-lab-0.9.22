@@ -108,7 +108,16 @@ app.post("/api/scanner/start", (req, res) => {
     { cwd: root, env, stdio: "inherit" });
   childMode = mode;
   child.on("error", (err) => { console.error("[ui] spawn falhou", err); child = null; childMode = null; });
-  child.on("exit", () => { child = null; childMode = null; try { writeFileSync(lockPath, "0"); } catch {} });
+  child.on("exit", () => {
+    child = null; childMode = null;
+    // Só limpa lock órfão: se outro executor assumiu (pid vivo), não toca.
+    try {
+      const pid = Number(readFileSync(lockPath, "utf8"));
+      let alive = false;
+      try { process.kill(pid, 0); alive = pid > 0; } catch { alive = false; }
+      if (!alive) writeFileSync(lockPath, "0");
+    } catch {}
+  });
   res.json({ ok: true, mode, durationMs, endPolicy });
 });
 

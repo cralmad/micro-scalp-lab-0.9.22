@@ -9,7 +9,7 @@
  * SCAN_CANDLE_MS, SCAN_GECKO_BUDGET_PER_MIN, SCAN_DEX_BUDGET_PER_MIN,
  * SCAN_MIN_LIQ_USD, SCAN_MIN_VOL_M5_USD, SCAN_JOURNAL + OPP_* da strategy.
  */
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runScannerShadow } from "./scanner/shadow.js";
@@ -17,15 +17,49 @@ import { runScannerShadow } from "./scanner/shadow.js";
 const lockDir = join(dirname(fileURLToPath(import.meta.url)), "..", "data-scanner-shadow");
 mkdirSync(lockDir, { recursive: true });
 const lockPath = join(lockDir, "scanner.lock");
-if (existsSync(lockPath)) {
-  const pid = Number(readFileSync(lockPath, "utf8"));
-  let alive = false;
-  try { process.kill(pid, 0); alive = pid > 0 && pid !== process.pid; } catch { alive = false; }
-  if (alive) { console.error(`[scanner] já rodando (pid ${pid}) — recusando segundo executor`); process.exit(1); }
+// Lock atômico: criação exclusiva (wx) é a única porta de entrada.
+// Lock stale é removido via rename p/ nome único e conferência do PID
+// removido — nunca sobrescrever lock de outro executor (corrida entre
+// dois starts simultâneos = compra dobrada na mesma carteira).
+function pidAlive(pid: number): boolean {
+  if (!(pid > 0) || pid === process.pid) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
 }
-try { const fd = openSync(lockPath, "wx"); writeFileSync(fd, String(process.pid)); closeSync(fd); }
-catch { writeFileSync(lockPath, String(process.pid)); }
-process.on("exit", () => { try { writeFileSync(lockPath, "0"); } catch {} });
+for (let attempt = 0; ; attempt++) {
+  try {
+    const fd = openSync(lockPath, "wx");
+    writeFileSync(fd, String(process.pid)); closeSync(fd);
+    break; // lock nosso
+  } catch (err: any) {
+    if (err?.code !== "EEXIST" || attempt >= 10) throw err;
+  }
+  let pid = NaN;
+  try { pid = Number(readFileSync(lockPath, "utf8")); } catch { continue; }
+  if (pidAlive(pid)) {
+    console.error(`[scanner] já rodando (pid ${pid}) — recusando segundo executor`);
+    process.exit(1);
+  }
+  // Stale: reivindica removendo atomicamente; se o conteúdo removido
+  // não é o PID stale lido, era lock novo de outro — restaura e retenta.
+  const trash = `${lockPath}.stale-${process.pid}-${attempt}`;
+  try { renameSync(lockPath, trash); } catch { continue; }
+  let removedPid = NaN;
+  try { removedPid = Number(readFileSync(trash, "utf8")); } catch {}
+  if (removedPid !== pid && pidAlive(removedPid)) {
+    try { linkSync(trash, lockPath); } catch { /* outro já assumiu */ }
+    try { rmSync(trash, { force: true }); } catch {}
+    console.error(`[scanner] já rodando (pid ${removedPid}) — recusando segundo executor`);
+    process.exit(1);
+  }
+  try { rmSync(trash, { force: true }); } catch {}
+}
+// Exit só limpa se o lock ainda é nosso (outro pode ter assumido).
+process.on("exit", () => {
+  try {
+    if (Number(readFileSync(lockPath, "utf8")) === process.pid)
+      writeFileSync(lockPath, "0");
+  } catch {}
+});
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name);

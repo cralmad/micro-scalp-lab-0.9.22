@@ -206,8 +206,13 @@ export async function runScannerShadow(
       let reason: string | null = null;
       // Pool drenado gera preço artificial astronômico (FOLIO/BANTHROPIC):
       // nunca é take-profit, é armadilha fechando.
+      const priceAgeMs = nowMs - (latestPriceAtMs.get(slot.mint) ?? slot.openedAtMs);
       if (pnlPct > 100) reason = "drenagem_preco_artificial";
       else if (forceReason) reason = forceReason;
+      // Feed sumiu >90s com slot aberto = drenagem provável (pool morto
+      // some do Dex/Gecko): sair tentando vender, não ficar cego até
+      // exposição máxima. Venda live usa Jupiter, independe do feed.
+      else if (priceAgeMs > 90_000) reason = "preco_stale_feed_sumiu";
       else if (liqDropPct >= 15) reason = `drenagem_liq_drop_${liqDropPct.toFixed(0)}pct`;
       // Salto de preço sem TP proporcional = pool drenando: sair já,
       // antes de virar preço artificial sem rota (GEN 2026-12-19).
@@ -238,7 +243,7 @@ export async function runScannerShadow(
         symbol: slot.symbol, mint: slot.mint, pool: slot.pool, profile: slot.profile,
         reason, pnlPct: Math.round(pnlPct * 100) / 100, pnlSimSol: pnlSol, paper: !!cfg.paper, extendedMin: slot.extendedMin,
         lotSol: slot.risk.lotSol, riskTier: slot.risk.tier, ageMin: Math.round(ageMin * 10) / 10,
-        liqDropPct: Math.round(liqDropPct),
+        liqDropPct: Math.round(liqDropPct), priceAgeMs: Math.round(priceAgeMs),
       });
       console.log(`[shadow] SLOT_LIBERADO ${slot.symbol} motivo=${reason} pnl=${pnlPct.toFixed(2)}%`);
       if (cfg.live) {
@@ -376,12 +381,24 @@ export async function runScannerShadow(
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
 
+  // Parar precisa valer também durante espera de orçamento/API:
+  // discovery/gate bloqueados em budget não podem atrasar a venda.
+  function checkStopFile(): boolean {
+    if (stopped) return true;
+    if (!existsSync(stopFile)) return false;
+    try { stopSell = JSON.parse(readFileSync(stopFile, "utf8")).closePositions !== false; } catch {}
+    journal("parada_manual_solicitada", { closePositions: stopSell });
+    stopped = true;
+    return true;
+  }
+
   async function acquire(budget: RateBudget): Promise<boolean> {
     while (!stopped && Date.now() < deadlineMs) {
+      if (checkStopFile()) return false;
       const r = budget.tryAcquire(Date.now());
       if (r.ok) return true;
       if (Date.now() + r.waitMs >= deadlineMs) return false;
-      await sleep(Math.min(r.waitMs, 1_000));
+      await sleep(Math.min(r.waitMs, 250));
     }
     return false;
   }
@@ -396,6 +413,7 @@ export async function runScannerShadow(
     if (reserve > 0 && budget.usedInWindow(Date.now()) >= budget.maxPerWindow - reserve)
       return null;
     if (!(await acquire(budget))) return null;
+    if (checkStopFile()) return null;
     try {
       const res = await fetchWithTimeout(url, {
         headers: { accept: "application/json" },
@@ -959,11 +977,7 @@ export async function runScannerShadow(
 
   while (!stopped && !roundDone && (Date.now() < deadlineMs || (endPolicy === "continue" && slots.size > 0))) {
     const nowMs = Date.now();
-    if (existsSync(stopFile)) {
-      try { stopSell = JSON.parse(readFileSync(stopFile, "utf8")).closePositions !== false; } catch {}
-      journal("parada_manual_solicitada", { closePositions: stopSell }); stopped = true;
-      break;
-    }
+    if (checkStopFile()) break;
     if (!pastDeadline && nowMs >= deadlineMs) {
       pastDeadline = true;
       journal("fim_tempo_rodada", { endPolicy, slotsOpen: slots.size });
