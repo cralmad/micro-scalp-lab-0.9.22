@@ -28,7 +28,10 @@
     "smoke:ui": "tsx scripts/ui-smoke.mjs",
     "smoke:ui-live-dry": "tsx scripts/ui-live-dry-smoke.mjs",
     "smoke:p0": "tsx scripts/p0-security-smoke.mjs",
-    "smoke:opportunity": "tsx scripts/opportunity-smoke.mjs"
+    "smoke:opportunity": "tsx scripts/opportunity-smoke.mjs",
+    "scanner:shadow": "tsx src/scanner-shadow.ts",
+    "scanner:validate": "node scripts/scanner-validate-onchain.mjs",
+    "smoke:scanner-shadow": "tsx scripts/scanner-shadow-smoke.mjs"
   },
   "engines": {
     "node": ">=20"

@@ -69,6 +69,7 @@ import {
 } from "./signals/opportunity.js";
 import {
   fetchOpportunityCandles,
+  fetchLastSwap,
   flowFromTick,
 } from "./market/opportunity-feed.js";
 import { fetchJupiterPriceTick } from "./market/jupiter-price.js";
@@ -2472,6 +2473,35 @@ async function runAutoTick(
           if (pollCount % 5 === 0)
             log(`OPP snapshot defasado: candle há ${(Date.now() / 1000 - verdict.candleTs).toFixed(0)}s — sem entrada`);
           return;
+        }
+        // Gate último swap (auditoria fill×tick 2026-12-19): mid defasado
+        // >2% do último swap real ou swap velho (>60s) = sem entrada.
+        // Fail-closed em erro de feed.
+        {
+          const pool = (tick.pairAddress || appConfig.poolAddress || "").trim();
+          let swap = null;
+          try {
+            swap = pool ? await fetchLastSwap(pool, appConfig.mint) : null;
+          } catch (e) {
+            if (pollCount % 5 === 0)
+              log(`OPP gate swap: feed falhou (${String(e)}) — sem entrada (fail-closed)`);
+            return;
+          }
+          const ageS = swap ? (Date.now() - swap.tsMs) / 1000 : Infinity;
+          const divPct =
+            swap && tick.priceUsd > 0
+              ? (tick.priceUsd / swap.priceUsd - 1) * 100
+              : NaN;
+          if (!swap || ageS > 60 || !(Math.abs(divPct) <= 2)) {
+            if (pollCount % 5 === 0)
+              log(
+                `OPP gate swap: mid vs último swap div=${Number.isFinite(divPct) ? divPct.toFixed(2) + "%" : "—"} idade=${Number.isFinite(ageS) ? ageS.toFixed(0) + "s" : "—"} — sem entrada (preço defasado)`
+              );
+            return;
+          }
+          log(
+            `OPP gate swap OK: div=${divPct.toFixed(2)}% idade=${ageS.toFixed(0)}s swapPx=${swap.priceUsd.toExponential(4)} kind=${swap.kind}`
+          );
         }
         oppLastEntryCandleTs = verdict.candleTs;
         oppProfile = verdict.profile;

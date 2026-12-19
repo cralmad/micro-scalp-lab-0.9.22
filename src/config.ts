@@ -479,7 +479,7 @@ export const appConfig = {
     )
   ),
   /** Queda % de liquidez que dispara kill (ex. 25 = −25%). */
-  liqDropPct: num("LIQ_DROP_PCT", 25),
+  liqDropPct: num("LIQ_DROP_PCT", oppDefault("LIQ_DROP_PCT", 25, 45)),
   liqDropWindowMs: num("LIQ_DROP_WINDOW_MS", 30_000),
   maxDrawdownUsd,
   maxLossesStreak: num("MAX_LOSSES_STREAK", oppDefault("MAX_LOSSES_STREAK", 3, 6)),

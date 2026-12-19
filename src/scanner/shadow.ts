@@ -1,0 +1,794 @@
+/**
+ * Scanner shadow rotativo: discovery DexScreener + watchlist viva +
+ * candles/gate GeckoTerminal com orçamento global de requisições.
+ *
+ * NÃO executa nada (nem paper): registra em journal JSONL onde teria
+ * entrado (would_enter) e o retorno forward do sinal. Paper multi-token
+ * é a etapa seguinte, com portfólio/posições — fora daqui de propósito.
+ */
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  evaluateOpportunity,
+  type OpportunityConfig,
+} from "../signals/opportunity.js";
+import { fetchWithTimeout, sleep } from "../market/http-retry.js";
+import { executeLiveSwap } from "../execution/live.js";
+import {
+  RateBudget,
+  alternativeProfile,
+  assessRisk,
+  nascimentoProfile,
+  type RiskAssessment,
+  candidatesFromDexPairs,
+  candidatesFromGeckoPools,
+  candlesFromGecko,
+  classifyWatchState,
+  evictionReason,
+  lastSwapFromGecko,
+  lastSwapGate,
+  shouldReplace,
+  toWatchToken,
+  type Candidate,
+  type WatchToken,
+} from "./shadow-core.js";
+
+export interface ScannerShadowConfig {
+  durationMs: number;
+  watchlistSize: number;
+  discoveryMs: number;
+  dexPollMs: number;
+  /** Intervalo de candle p/ WATCH; HOT usa hotCandleMs. */
+  candleMs: number;
+  hotCandleMs: number;
+  geckoBudgetPerMin: number;
+  dexBudgetPerMin: number;
+  minLiquidityUsd: number;
+  minVolumeM5Usd: number;
+  /** Páginas de trending_pools + pools do Gecko por discovery. */
+  geckoDiscoveryPages: number;
+  journalPath: string;
+  paper?: boolean;
+  live?: boolean;
+  opportunity: OpportunityConfig;
+}
+
+export interface ScannerShadowSummary {
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  discoveryCycles: number;
+  reservoirPeak: number;
+  watchlistPeak: number;
+  rotations: number;
+  evictions: Record<string, number>;
+  verdicts: number;
+  verdictPass: number;
+  gateAttempts: number;
+  gatePass: number;
+  gateRejects: Record<string, number>;
+  signals: {
+    symbol: string;
+    mint: string;
+    pool: string;
+    at: string;
+    priceUsd: number;
+    profile: string;
+    swapTxHash: string | null;
+  }[];
+  forwards: { symbol: string; horizonSec: number; returnPct: number }[];
+  api: {
+    geckoRequests: number;
+    gecko429: number;
+    dexRequests: number;
+    dex429: number;
+  };
+  slotsOpened: number;
+  slotsClosed: number;
+  slotPnlSimSol: number;
+  finalWatchlist: { symbol: string; mint: string; state: string }[];
+  journalPath: string;
+}
+
+const DEX = "https://api.dexscreener.com";
+const GT = "https://api.geckoterminal.com/api/v2";
+const SIGNAL_COOLDOWN_MS = 90_000;
+const GATE_MIN_INTERVAL_MS = 60_000;
+const MAX_ROTATIONS_PER_MIN = 3;
+const FORWARD_HORIZONS_SEC = [60, 120, 300];
+
+interface PendingForward {
+  symbol: string;
+  mint: string;
+  entryPriceUsd: number;
+  atMs: number;
+  done: Set<number>;
+}
+
+export async function runScannerShadow(
+  cfg: ScannerShadowConfig
+): Promise<ScannerShadowSummary> {
+  const startedAtMs = Date.now();
+  const deadlineMs = startedAtMs + cfg.durationMs;
+  // Gecko free pune burst: orçamento baixo + espaçamento de 4s entre calls.
+  const geckoBudget = new RateBudget(cfg.geckoBudgetPerMin, 60_000, 5_000);
+  const dexBudget = new RateBudget(cfg.dexBudgetPerMin, 60_000, 500);
+  const reservoir = new Map<string, Candidate>();
+  const watch = new Map<string, WatchToken>();
+  const latestPrice = new Map<string, number>();
+  const rotationStamps: number[] = [];
+  /** Cooldown pós-expulsão: sem reentrada imediata (loop visto no shadow). */
+  const evictedUntilMs = new Map<string, number>();
+  const forwards: PendingForward[] = [];
+  /** 3 slots de trade: Discovery só trabalha p/ slot livre. */
+  const MAX_SLOTS = 3;
+  interface Slot {
+    symbol: string; mint: string; pool: string; profile: string;
+    entryPriceUsd: number; entryLiquidityUsd: number; openedAtMs: number;
+    tpPct: number; slPct: number; risk: RiskAssessment;
+    samples: { t: number; pnl: number }[]; extendedMin: number; tokensRaw?: string;
+  }
+  const slots = new Map<string, Slot>();
+  const mintAuthCache = new Map<string, { mint: boolean | null; freeze: boolean | null }>();
+  let discoveryPausedLogged = false;
+
+  async function mintAuthorities(mint: string) {
+    const cached = mintAuthCache.get(mint);
+    if (cached) return cached;
+    let out: { mint: boolean | null; freeze: boolean | null } = { mint: null, freeze: null };
+    try {
+      const r = await fetch(process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getAccountInfo",
+          params: [mint, { encoding: "jsonParsed" }] }),
+      });
+      const j: any = await r.json();
+      const info = j?.result?.value?.data?.parsed?.info;
+      if (info) out = { mint: info.mintAuthority != null, freeze: info.freezeAuthority != null };
+    } catch { /* desconhecido = fator de risco, não exclusão */ }
+    mintAuthCache.set(mint, out);
+    return out;
+  }
+
+  function checkSlots(nowMs: number): void {
+    for (const slot of [...slots.values()]) {
+      const price = latestPrice.get(slot.mint);
+      const token = watch.get(slot.mint);
+      const ageMin = (nowMs - slot.openedAtMs) / 60_000;
+      const pnlPct = price ? (price / slot.entryPriceUsd - 1) * 100 : 0;
+      const liqDropPct = token && slot.entryLiquidityUsd > 0
+        ? (1 - token.liquidityUsd / slot.entryLiquidityUsd) * 100 : 0;
+      slot.samples.push({ t: nowMs, pnl: pnlPct });
+      if (slot.samples.length > 400) slot.samples.shift();
+      const old = [...slot.samples].reverse().find((x) => nowMs - x.t >= 4 * 60_000) ?? slot.samples[0];
+      const trendPnl = old ? pnlPct - old.pnl : 0; // variação do PnL ~4min
+      let reason: string | null = null;
+      // Pool drenado gera preço artificial astronômico (FOLIO/BANTHROPIC):
+      // nunca é take-profit, é armadilha fechando.
+      if (pnlPct > 100) reason = "drenagem_preco_artificial";
+      else if (liqDropPct >= 30) reason = `drenagem_liq_drop_${liqDropPct.toFixed(0)}pct`;
+      else if (pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
+      else if (pnlPct >= slot.tpPct) reason = "take_profit";
+      else if (ageMin >= 30) reason = "exposicao_maxima_30min";
+      else if (ageMin >= slot.risk.maxExposureMin + slot.extendedMin) {
+        // Adriano: tempo não é motivo; sair só com lateral-para-baixo
+        // fundamentado. Crescendo ou recuperando (TENEO 29min +0,53%,
+        // WHOSRIGHT DCA) estende 5min até teto 30min.
+        if ((pnlPct >= -0.5 && trendPnl >= -0.2) || trendPnl >= 0.3) {
+          slot.extendedMin += 5;
+          journal("slot_extended", { symbol: slot.symbol, mint: slot.mint, ageMin: Math.round(ageMin), pnlPct: Math.round(pnlPct*100)/100, trendPnl: Math.round(trendPnl*100)/100, extendedMin: slot.extendedMin });
+        } else reason = "exposicao_lateral_baixa";
+      }
+      else if (ageMin >= 8 && pnlPct <= -1 && trendPnl <= -0.5) reason = "lateral_para_baixo";
+      if (!reason) continue;
+      slots.delete(slot.mint);
+      summary.slotsClosed++;
+      // Paper: overhead real da carteira ~0,0008 SOL/lado + slippage 0,3%.
+      const grossSol = reason === "drenagem_preco_artificial" ? -slot.risk.lotSol : slot.risk.lotSol * pnlPct / 100;
+      const pnlSol = cfg.paper ? grossSol - 0.0016 - slot.risk.lotSol * 0.003 : grossSol;
+      summary.slotPnlSimSol += pnlSol;
+      if (token) token.cooldownUntilMs = nowMs + (reason === "take_profit" ? 60_000 : slot.risk.reentryCooldownMin * 60_000); // TP: reentrar rápido, padrão repetição
+      journal("slot_released", {
+        symbol: slot.symbol, mint: slot.mint, pool: slot.pool, profile: slot.profile,
+        reason, pnlPct: Math.round(pnlPct * 100) / 100, pnlSimSol: pnlSol, paper: !!cfg.paper, extendedMin: slot.extendedMin,
+        lotSol: slot.risk.lotSol, riskTier: slot.risk.tier, ageMin: Math.round(ageMin * 10) / 10,
+        liqDropPct: Math.round(liqDropPct),
+      });
+      console.log(`[shadow] SLOT_LIBERADO ${slot.symbol} motivo=${reason} pnl=${pnlPct.toFixed(2)}%`);
+      if (cfg.live && slot.tokensRaw) {
+        const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
+        void executeLiveSwap({
+          mint: slot.mint, side: "sell", midUsd: price ?? slot.entryPriceUsd,
+          notionalUsd: slot.risk.lotSol * solPx, tokensRaw: slot.tokensRaw,
+          reason: `scanner_slot_${reason}`,
+        }).then((sell) => journal(sell.ok ? "live_sell" : "live_sell_failed", {
+          symbol: slot.symbol, mint: slot.mint, reason,
+          signature: sell.signature, dryRun: sell.dryRun, error: sell.error,
+        })).catch((err) => journal("live_sell_failed", {
+          symbol: slot.symbol, mint: slot.mint, reason, error: String(err),
+        }));
+      }
+    }
+  }
+  const summary: ScannerShadowSummary = {
+    startedAt: new Date(startedAtMs).toISOString(),
+    endedAt: "",
+    durationMs: cfg.durationMs,
+    discoveryCycles: 0,
+    reservoirPeak: 0,
+    watchlistPeak: 0,
+    rotations: 0,
+    evictions: {},
+    verdicts: 0,
+    verdictPass: 0,
+    gateAttempts: 0,
+    gatePass: 0,
+    gateRejects: {},
+    signals: [],
+    forwards: [],
+    slotsOpened: 0,
+    slotsClosed: 0,
+    slotPnlSimSol: 0,
+    api: { geckoRequests: 0, gecko429: 0, dexRequests: 0, dex429: 0 },
+    finalWatchlist: [],
+    journalPath: cfg.journalPath,
+  };
+
+  mkdirSync(dirname(cfg.journalPath), { recursive: true });
+  const journal = (event: string, data: Record<string, unknown> = {}) => {
+    appendFileSync(
+      cfg.journalPath,
+      JSON.stringify({ ts: new Date().toISOString(), event, ...data }) + "\n"
+    );
+  };
+
+  let stopped = false;
+  const onSignal = () => {
+    stopped = true;
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  async function acquire(budget: RateBudget): Promise<boolean> {
+    while (!stopped && Date.now() < deadlineMs) {
+      const r = budget.tryAcquire(Date.now());
+      if (r.ok) return true;
+      if (Date.now() + r.waitMs >= deadlineMs) return false;
+      await sleep(Math.min(r.waitMs, 1_000));
+    }
+    return false;
+  }
+
+  async function fetchJson(
+    url: string,
+    budget: RateBudget,
+    label: string,
+    reserve = 0
+  ): Promise<unknown | null> {
+    // Baixa prioridade (discovery) não consome a reserva de candle/gate.
+    if (reserve > 0 && budget.usedInWindow(Date.now()) >= budget.maxPerWindow - reserve)
+      return null;
+    if (!(await acquire(budget))) return null;
+    try {
+      const res = await fetchWithTimeout(url, {
+        headers: { accept: "application/json" },
+      });
+      if (res.status === 429) {
+        const retryAfter = Number(res.headers.get("retry-after"));
+        budget.trip(
+          Date.now(),
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? retryAfter * 1_000
+            : 30_000
+        );
+        journal("api_rate_limited", { label });
+        return null;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } catch (err) {
+      journal("api_error", { label, error: String(err) });
+      return null;
+    }
+  }
+
+  const rotationsInLastMin = (nowMs: number) =>
+    rotationStamps.filter((t) => nowMs - t < 60_000).length;
+
+  function addToWatch(c: Candidate, nowMs: number, reason: string): void {
+    const slot = watch.size;
+    const stagger = Math.floor((60_000 / cfg.watchlistSize) * slot);
+    const token = toWatchToken(c, nowMs, nowMs + stagger);
+    watch.set(c.mint, token);
+    latestPrice.set(c.mint, c.priceUsd);
+    journal("watch_in", {
+      symbol: c.symbol, mint: c.mint, pool: c.pool, reason,
+      cheapScore: c.cheapScore, liquidityUsd: Math.round(c.liquidityUsd),
+      volumeM5Usd: Math.round(c.flow.volumeM5Usd ?? 0),
+    });
+  }
+
+  function removeFromWatch(token: WatchToken, reason: string): void {
+    watch.delete(token.mint);
+    evictedUntilMs.set(token.mint, Date.now() + 300_000);
+    journal("watch_out", {
+      symbol: token.symbol, mint: token.mint, reason,
+      state: token.state, signals: token.signals,
+      dwellSec: Math.round((Date.now() - token.enteredWatchAtMs) / 1_000),
+    });
+  }
+
+  function fillSlots(nowMs: number, reason: string): void {
+    if (watch.size >= cfg.watchlistSize) return;
+    const challengers = [...reservoir.values()]
+      .filter((c) => !watch.has(c.mint) && nowMs >= (evictedUntilMs.get(c.mint) ?? 0))
+      .sort((a, b) => b.cheapScore - a.cheapScore);
+    for (const c of challengers) {
+      if (watch.size >= cfg.watchlistSize) break;
+      addToWatch(c, nowMs, reason);
+    }
+    summary.watchlistPeak = Math.max(summary.watchlistPeak, watch.size);
+  }
+
+  function rotateByMerit(nowMs: number): void {
+    if (watch.size < cfg.watchlistSize) return;
+    const challengers = [...reservoir.values()]
+      .filter((c) => !watch.has(c.mint) && nowMs >= (evictedUntilMs.get(c.mint) ?? 0))
+      .sort((a, b) => b.cheapScore - a.cheapScore);
+    for (const challenger of challengers) {
+      if (rotationsInLastMin(nowMs) >= MAX_ROTATIONS_PER_MIN) return;
+      const worst = [...watch.values()]
+        .filter((t) => t.state === "WATCH")
+        .sort((a, b) => a.cheapScore - b.cheapScore)[0];
+      if (!worst || !shouldReplace(worst, challenger, nowMs)) return;
+      removeFromWatch(worst, "substituido_por_merito");
+      addToWatch(challenger, nowMs, "merito");
+      rotationStamps.push(nowMs);
+      summary.rotations++;
+    }
+  }
+
+  function checkEvictions(nowMs: number): void {
+    let removed = false;
+    for (const token of [...watch.values()]) {
+      const reason = evictionReason({ ...token, nowMs });
+      if (!reason) continue;
+      removeFromWatch(token, reason);
+      summary.evictions[reason] = (summary.evictions[reason] ?? 0) + 1;
+      removed = true;
+    }
+    if (removed) fillSlots(nowMs, "reposicao");
+  }
+
+  function mergeCandidate(c: Candidate, nowMs: number): void {
+    const prev = reservoir.get(c.mint);
+    reservoir.set(c.mint, {
+      ...c,
+      discoveredAtMs: prev?.discoveredAtMs ?? c.discoveredAtMs,
+    });
+    const token = watch.get(c.mint);
+    if (token && c.pool !== token.pool) {
+      // Pool do token é sticky: só troca p/ pool comprovadamente mais
+      // ativo. Gecko discovery não troca de volta (flip-flop) e Dex não
+      // troca p/ pool de maior liquidez e volume ínfimo (pool morto
+      // cegou FOLIO/TENEO no shadow longo).
+      const newVol = c.flow.volumeM5Usd ?? 0;
+      const curVol = token.flow.volumeM5Usd ?? 0;
+      if (c.source === "gecko" || newVol < curVol) return;
+    }
+    latestPrice.set(c.mint, c.priceUsd);
+    if (!token) return;
+    if (token.pool !== c.pool) {
+      journal("pool_change", {
+        symbol: token.symbol, mint: token.mint,
+        from: token.pool, to: c.pool,
+      });
+      token.candles = [];
+      token.verdict = null;
+      token.nextCandleAtMs = nowMs;
+      token.peakLiquidityUsd = c.liquidityUsd;
+    }
+    if (token.liquiditySource !== c.source) {
+      // Liquidez Dex ≠ reserve Gecko: trocar de fonte reseta o pico,
+      // senão vira liq_drop falso (visto no 2º shadow real).
+      token.liquiditySource = c.source;
+      token.peakLiquidityUsd = c.liquidityUsd;
+    }
+    token.source = c.source;
+    token.symbol = c.symbol;
+    token.pool = c.pool;
+    token.priceUsd = c.priceUsd;
+    token.liquidityUsd = c.liquidityUsd;
+    token.flow = c.flow;
+    token.cheapScore = c.cheapScore;
+    token.lastSeenAtMs = nowMs;
+    token.peakLiquidityUsd = Math.max(token.peakLiquidityUsd, c.liquidityUsd);
+  }
+
+  async function discovery(nowMs: number): Promise<void> {
+    summary.discoveryCycles++;
+    const mints = new Set<string>();
+    for (const path of ["/token-boosts/latest/v1", "/token-profiles/latest/v1"]) {
+      const data = await fetchJson(`${DEX}${path}`, dexBudget, `dex${path}`);
+      if (!Array.isArray(data)) continue;
+      for (const t of data as { chainId?: string; tokenAddress?: string }[]) {
+        if (t.chainId === "solana" && t.tokenAddress) mints.add(t.tokenAddress);
+      }
+    }
+    const list = [...mints];
+    for (let i = 0; i < list.length; i += 30) {
+      const batch = list.slice(i, i + 30).join(",");
+      const data = await fetchJson(
+        `${DEX}/tokens/v1/solana/${batch}`,
+        dexBudget,
+        "dex/tokens-batch"
+      );
+      const cands = candidatesFromDexPairs(data, {
+        minLiquidityUsd: cfg.minLiquidityUsd,
+        minVolumeM5Usd: cfg.minVolumeM5Usd,
+        nowMs,
+      });
+      for (const c of cands) mergeCandidate(c, nowMs);
+    }
+    // Gecko trending + pools + new_pools: boosts/profiles sozinhos não
+    // enchem a watchlist e pool novo explosivo (PQAI, 2026-12-19: volM5
+    // US$52k, reserve US$16,8k) não entra no top de trending/pools nem
+    // tem boost/profile — sem new_pools o Discovery nem apresenta.
+    // new_pools é firehose (~40 pools/min): 2 páginas cobrem ~1min e o
+    // Banthropic (pool de 25min) continuou invisível. 5 páginas/ciclo de
+    // 2min cobrem a janela inteira de nascimentos; trending/pools 1 pág.
+    const geckoSources: [string, number][] = [
+      ["new_pools", 3],
+      ["trending_pools?duration=5m", cfg.geckoDiscoveryPages],
+      ["pools", 1],
+    ];
+    for (const [source, pages] of geckoSources) {
+      for (let page = 1; page <= pages; page++) {
+        const data = await fetchJson(
+          `${GT}/networks/solana/${source}${source.includes("?") ? "&" : "?"}page=${page}&include=base_token,quote_token`,
+          geckoBudget,
+          `gecko/${source}`,
+          6
+        );
+        if (!data) continue;
+        const cands = candidatesFromGeckoPools(data, {
+          minLiquidityUsd: cfg.minLiquidityUsd,
+          minVolumeM5Usd: cfg.minVolumeM5Usd,
+          nowMs,
+        });
+        for (const c of cands) mergeCandidate(c, nowMs);
+      }
+    }
+    // Poda do reservatório: candidato não visto há 15min e fora da watchlist.
+    for (const [mint, c] of reservoir) {
+      if (!watch.has(mint) && nowMs - c.lastSeenAtMs > 15 * 60_000)
+        reservoir.delete(mint);
+    }
+    summary.reservoirPeak = Math.max(summary.reservoirPeak, reservoir.size);
+    fillSlots(nowMs, summary.discoveryCycles === 1 ? "inicial" : "reposicao");
+    rotateByMerit(nowMs);
+    journal("discovery", {
+      cycle: summary.discoveryCycles,
+      reservoir: reservoir.size,
+      watchlist: [...watch.values()].map((t) => `${t.symbol}:${t.state}`),
+    });
+  }
+
+  async function dexPoll(nowMs: number): Promise<void> {
+    const mints = new Set<string>([
+      ...watch.keys(),
+      ...forwards.filter((f) => f.done.size < FORWARD_HORIZONS_SEC.length).map((f) => f.mint),
+    ]);
+    if (mints.size === 0) return;
+    const list = [...mints];
+    for (let i = 0; i < list.length; i += 30) {
+      const batch = list.slice(i, i + 30).join(",");
+      const data = await fetchJson(
+        `${DEX}/tokens/v1/solana/${batch}`,
+        dexBudget,
+        "dex/watch-poll"
+      );
+      // Sem filtros baratos aqui: token vigiado que morreu precisa aparecer
+      // com volume/liquidez baixos p/ a rotação enxergar a morte.
+      const cands = candidatesFromDexPairs(data, {
+        minLiquidityUsd: 0,
+        minVolumeM5Usd: 0,
+        nowMs,
+      });
+      for (const c of cands) mergeCandidate(c, nowMs);
+    }
+    for (const f of forwards) {
+      const price = latestPrice.get(f.mint);
+      if (!price) continue;
+      for (const horizon of FORWARD_HORIZONS_SEC) {
+        if (f.done.has(horizon)) continue;
+        if (nowMs - f.atMs < horizon * 1_000) continue;
+        f.done.add(horizon);
+        const returnPct = (price / f.entryPriceUsd - 1) * 100;
+        summary.forwards.push({ symbol: f.symbol, horizonSec: horizon, returnPct });
+        journal("signal_forward", {
+          symbol: f.symbol, mint: f.mint, horizonSec: horizon,
+          entryPriceUsd: f.entryPriceUsd, priceUsd: price,
+          returnPct: Math.round(returnPct * 100) / 100,
+        });
+      }
+    }
+  }
+
+  async function gateAndSignal(token: WatchToken, nowMs: number): Promise<void> {
+    const verdict = token.verdict;
+    if (!verdict) return;
+    const alt = verdict.pass ? null
+      : alternativeProfile(verdict.metrics)
+        ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
+    if (!verdict.pass && !alt) return;
+    if (slots.has(token.mint)) return;
+    if (slots.size >= MAX_SLOTS) {
+      journal("signal_skipped_slots_full", { symbol: token.symbol, mint: token.mint });
+      token.cooldownUntilMs = nowMs + SIGNAL_COOLDOWN_MS;
+      return;
+    }
+    const signalProfile = alt ?? verdict.profile;
+    if (token.lastGateCandleTs === verdict.candleTs) return;
+    if (nowMs - token.lastGateAtMs < GATE_MIN_INTERVAL_MS) return;
+    if (nowMs < token.cooldownUntilMs) return;
+    token.lastGateCandleTs = verdict.candleTs;
+    token.lastGateAtMs = nowMs;
+    summary.gateAttempts++;
+    const body = await fetchJson(
+      `${GT}/networks/solana/pools/${token.pool}/trades`,
+      geckoBudget,
+      "gecko/trades"
+    );
+    const swap = body ? lastSwapFromGecko(body, token.mint) : null;
+    const gate = lastSwapGate({
+      decisionPriceUsd: token.priceUsd,
+      swap,
+      nowMs: Date.now(),
+    });
+    if (!gate.pass || !swap) {
+      summary.gateRejects[gate.reason] =
+        (summary.gateRejects[gate.reason] ?? 0) + 1;
+      journal("gate_reject", {
+        symbol: token.symbol, mint: token.mint, reason: gate.reason,
+        divergencePct: gate.divergencePct, swapAgeMs: gate.ageMs,
+        decisionPriceUsd: token.priceUsd, swapPriceUsd: swap?.priceUsd ?? null,
+        swapTxHash: swap?.txHash ?? null, swapTsMs: swap?.tsMs ?? null,
+        profile: signalProfile, detail: verdict.detail,
+      });
+      return;
+    }
+    summary.gatePass++;
+    token.signals++;
+    token.cooldownUntilMs = Date.now() + SIGNAL_COOLDOWN_MS;
+    token.state = "COOLDOWN";
+    summary.signals.push({
+      symbol: token.symbol, mint: token.mint, pool: token.pool,
+      at: new Date().toISOString(), priceUsd: swap.priceUsd,
+      profile: signalProfile, swapTxHash: swap.txHash,
+    });
+    forwards.push({
+      symbol: token.symbol, mint: token.mint,
+      entryPriceUsd: swap.priceUsd, atMs: Date.now(), done: new Set(),
+    });
+    const auth = await mintAuthorities(token.mint);
+    let jupiterSus = false;
+    try {
+      const r = await fetch(`https://lite-api.jup.ag/tokens/v2/search?query=${token.mint}`);
+      const j: any = await r.json();
+      jupiterSus = j?.[0]?.audit?.isSus === true;
+    } catch { /* sem Jupiter, risco segue pelos outros fatores */ }
+    // Suplantador é ratoeira sem saída (Adriano): fator de ELIMINAÇÃO,
+    // exceção à regra de regular sem excluir.
+    if (jupiterSus) {
+      journal("impersonator_veto", {
+        symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
+      });
+      token.cooldownUntilMs = Date.now() + 30 * 60_000;
+      return;
+    }
+    const risk = assessRisk({
+      mintAuthorityActive: auth.mint, freezeAuthorityActive: auth.freeze,
+      liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
+      amplitudePct: verdict.metrics.amplitudePct, profile: signalProfile, jupiterSus,
+    });
+    // TP/SL por perfil da oportunidade (Adriano): fluxo paga TP curto
+    // repetido; nascimento precisa TP largo p/ movimento grande e SL
+    // apertado; capitulação/frenético cortam rápido.
+    const profileTpSl: Record<string, { tp: number; sl: number }> = {
+      fluxo: { tp: 2, sl: 3 },
+      nascimento: { tp: 5, sl: 3 },
+      capitulacao: { tp: 3, sl: 3 },
+      frenetico: { tp: 3, sl: 4 },
+      oscilante: { tp: 2.5, sl: 3.5 },
+      calmo: { tp: 2, sl: 3 },
+    };
+    const tpsl = profileTpSl[signalProfile] ?? { tp: verdict.takeProfitPct, sl: verdict.stopLossPct };
+    let liveTokensRaw: string | undefined;
+    if (cfg.live) {
+      if (process.env.SCANNER_LIVE_CONFIRM !== "1") {
+        journal("live_blocked", { symbol: token.symbol, mint: token.mint, reason: "SCANNER_LIVE_CONFIRM!=1" });
+        return;
+      }
+      const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
+      const buy = await executeLiveSwap({
+        mint: token.mint, side: "buy", midUsd: swap.priceUsd,
+        notionalUsd: risk.lotSol * solPx, reason: `scanner_slot_${signalProfile}`,
+      });
+      journal(buy.ok ? "live_buy" : "live_buy_failed", {
+        symbol: token.symbol, mint: token.mint, lotSol: risk.lotSol,
+        signature: buy.signature, dryRun: buy.dryRun, error: buy.error,
+        tokensRaw: buy.fill?.tokensRaw,
+      });
+      if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; return; }
+      liveTokensRaw = buy.fill?.tokensRaw;
+    }
+    slots.set(token.mint, {
+      symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
+      entryPriceUsd: swap.priceUsd, entryLiquidityUsd: token.liquidityUsd,
+      openedAtMs: Date.now(), tpPct: tpsl.tp,
+      slPct: tpsl.sl * risk.slMultiplier, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw,
+    });
+    summary.slotsOpened++;
+    journal("slot_occupied", {
+      symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
+      riskTier: risk.tier, riskScore: risk.score, riskFactors: risk.factors,
+      lotSol: risk.lotSol, maxExposureMin: risk.maxExposureMin,
+      slPct: tpsl.sl * risk.slMultiplier, tpPct: tpsl.tp,
+      slotsUsed: slots.size,
+    });
+    journal("would_enter", {
+      symbol: token.symbol, mint: token.mint, pool: token.pool,
+      profile: signalProfile, score: verdict.score,
+      stopLossPct: verdict.stopLossPct, takeProfitPct: verdict.takeProfitPct,
+      decisionPriceUsd: token.priceUsd, swapPriceUsd: swap.priceUsd,
+      divergencePct: gate.divergencePct, swapAgeMs: gate.ageMs,
+      swapTxHash: swap.txHash, swapTsMs: swap.tsMs, swapKind: swap.kind,
+      swapVolumeUsd: swap.volumeUsd,
+      metrics: verdict.metrics, detail: verdict.detail,
+    });
+    console.log(
+      `[shadow] WOULD_ENTER ${token.symbol} perfil=${signalProfile} mint=${token.mint} ` +
+        `div=${gate.divergencePct?.toFixed(2)}% swapAge=${Math.round((gate.ageMs ?? 0) / 1000)}s`
+    );
+  }
+
+  async function refreshCandles(token: WatchToken, nowMs: number): Promise<void> {
+    token.nextCandleAtMs =
+      nowMs + (token.state === "HOT" ? cfg.hotCandleMs : cfg.candleMs);
+    const body = await fetchJson(
+      `${GT}/networks/solana/pools/${token.pool}/ohlcv/minute?aggregate=1&limit=30&currency=usd`,
+      geckoBudget,
+      "gecko/ohlcv",
+      1
+    );
+    if (!body) return;
+    const candles = candlesFromGecko(body);
+    if (candles.length === 0) return;
+    // Pool invertido (base=SOL): close destoa ordens de magnitude do mid.
+    const last = candles[candles.length - 1]!;
+    const ratio = last.close / token.priceUsd;
+    if (!(ratio > 0.2 && ratio < 5)) {
+      journal("candle_pool_invertido", {
+        symbol: token.symbol, mint: token.mint, ratio,
+      });
+      return;
+    }
+    token.candles = candles;
+    token.lastCandleFetchAtMs = Date.now();
+    const verdict = evaluateOpportunity(candles, token.flow, cfg.opportunity);
+    token.verdict = verdict;
+    summary.verdicts++;
+    if (verdict.pass) summary.verdictPass++;
+    token.lowVolChecks =
+      verdict.metrics.vol10Usd < cfg.opportunity.minVol10Usd
+        ? token.lowVolChecks + 1
+        : 0;
+    const lateral =
+      verdict.metrics.efficiency3 < 0.2 && verdict.metrics.amplitudePct < 4;
+    token.lateralSinceMs = lateral
+      ? token.lateralSinceMs ?? Date.now()
+      : null;
+    token.state = classifyWatchState(verdict, Date.now(), token.cooldownUntilMs);
+    if (token.state === "HOT") {
+      token.everHot = true;
+      token.nextCandleAtMs = Math.min(
+        token.nextCandleAtMs,
+        Date.now() + cfg.hotCandleMs
+      );
+    }
+    journal("verdict", {
+      symbol: token.symbol, mint: token.mint, state: token.state,
+      pass: verdict.pass, profile: verdict.profile,
+      altProfile: alternativeProfile(verdict.metrics), score: verdict.score,
+      fails: verdict.fails, metrics: verdict.metrics,
+    });
+    await gateAndSignal(token, Date.now());
+  }
+
+  journal("start", {
+    durationMs: cfg.durationMs,
+    watchlistSize: cfg.watchlistSize,
+    geckoBudgetPerMin: cfg.geckoBudgetPerMin,
+    dexBudgetPerMin: cfg.dexBudgetPerMin,
+    opportunity: cfg.opportunity,
+  });
+  console.log(
+    `[shadow] início duração=${Math.round(cfg.durationMs / 1000)}s ` +
+      `watchlist=${cfg.watchlistSize} journal=${cfg.journalPath}`
+  );
+
+  let nextDiscoveryAtMs = startedAtMs;
+  let nextDexPollAtMs = startedAtMs + cfg.dexPollMs;
+  let nextHeartbeatAtMs = startedAtMs + 30_000;
+
+  while (!stopped && Date.now() < deadlineMs) {
+    const nowMs = Date.now();
+    checkSlots(nowMs);
+    if (nowMs >= nextDiscoveryAtMs) {
+      if (slots.size >= MAX_SLOTS) {
+        if (!discoveryPausedLogged) {
+          discoveryPausedLogged = true;
+          journal("discovery_paused_slots_full", { slotsUsed: slots.size });
+        }
+        nextDiscoveryAtMs = nowMs + cfg.discoveryMs;
+        continue;
+      }
+      discoveryPausedLogged = false;
+      await discovery(nowMs);
+      nextDiscoveryAtMs = Date.now() + cfg.discoveryMs;
+      if (summary.discoveryCycles === 1) {
+        console.log(
+          `[shadow] watchlist inicial: ${[...watch.values()]
+            .map((t) => `${t.symbol}(${t.mint.slice(0, 6)}…)`)
+            .join(", ") || "(vazia)"}`
+        );
+      }
+      continue;
+    }
+    if (nowMs >= nextDexPollAtMs) {
+      await dexPoll(nowMs);
+      nextDexPollAtMs = Date.now() + cfg.dexPollMs;
+      continue;
+    }
+    checkEvictions(nowMs);
+    const due = [...watch.values()]
+      .filter((t) => nowMs >= t.nextCandleAtMs)
+      .sort((a, b) => {
+        const prio = (t: WatchToken) => (slots.has(t.mint) ? 0 : t.state === "HOT" ? 1 : 2);
+        return prio(a) - prio(b) || a.nextCandleAtMs - b.nextCandleAtMs;
+      })[0];
+    if (due) {
+      await refreshCandles(due, nowMs);
+      continue;
+    }
+    if (nowMs >= nextHeartbeatAtMs) {
+      nextHeartbeatAtMs = nowMs + 30_000;
+      console.log(
+        `[shadow] ${Math.round((deadlineMs - nowMs) / 1000)}s restantes | ` +
+          `watch=${[...watch.values()].map((t) => `${t.symbol}:${t.state}`).join(" ")} | ` +
+          `sinais=${summary.signals.length} slots=${slots.size}/3 rotações=${summary.rotations} ` +
+          `gecko=${geckoBudget.total}req dex=${dexBudget.total}req`
+      );
+    }
+    await sleep(250);
+  }
+
+  checkSlots(Date.now());
+  for (const slot of slots.values())
+    journal("slot_open_at_end", { symbol: slot.symbol, mint: slot.mint, profile: slot.profile });
+  summary.endedAt = new Date().toISOString();
+  summary.api = {
+    geckoRequests: geckoBudget.total,
+    gecko429: geckoBudget.rateLimited,
+    dexRequests: dexBudget.total,
+    dex429: dexBudget.rateLimited,
+  };
+  summary.finalWatchlist = [...watch.values()].map((t) => ({
+    symbol: t.symbol, mint: t.mint, state: t.state,
+  }));
+  journal("summary", { ...summary });
+  process.removeListener("SIGINT", onSignal);
+  process.removeListener("SIGTERM", onSignal);
+  return summary;
+}

@@ -213,9 +213,13 @@ export function evaluateOpportunity(
       fails.push(
         `micro-dip3 ${microDip3Pct.toFixed(1)}% > ${cfg.maxMicroDipPct}% (colapso)`
       );
-    if (posInRange > cfg.maxPosInRange)
+    const maxPos =
+      profNow === "frenetico" && (trend15Pct ?? 0) > 20
+        ? Math.max(cfg.maxPosInRange, 0.8)
+        : cfg.maxPosInRange;
+    if (posInRange > maxPos)
       fails.push(
-        `posRange ${posInRange.toFixed(2)} > ${cfg.maxPosInRange} (perto do topo 10m)`
+        `posRange ${posInRange.toFixed(2)} > ${maxPos} (perto do topo 10m)`
       );
     if (trend10Pct <= -12)
       fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ -12% (faca)`);

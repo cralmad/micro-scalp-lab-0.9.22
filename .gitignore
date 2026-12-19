@@ -4,6 +4,7 @@ dist/
 .env.local
 .env.*.local
 data/
+data-scanner-shadow/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
@@ -12,3 +13,4 @@ data/
 *.pem
 id.json
 keypair.json
+data-paper-*/
