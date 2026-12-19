@@ -30,6 +30,7 @@ async function tick(){
     const r=await apiFetch("/api/scanner/state"); const {state:s}=await r.json();
     if(!s){$("meta").textContent="Nenhuma rodada registrada. Rode: npm run scanner:shadow -- --duration-ms 1800000 --watchlist 12 --paper";return;}
     const stale=(Date.now()-new Date(s.updatedAt).getTime())>15000;
+    const ended=!s.running||stale;
     $("badges").innerHTML=
       `<span class="badge2 ${s.running&&!stale?"paper":"off"}">${s.running&&!stale?"● RODANDO":"○ PARADO"}</span>`+
       `<span class="badge2 ${s.mode==="live"?"live":"paper"}">${s.mode.toUpperCase()}</span>`+
@@ -38,8 +39,8 @@ async function tick(){
       `<span class="badge2">Slots ${s.slots.length}/3</span>`+
       (s.profitTargetSol>0?`<span class="badge2 ${s.targetReached?"dry":""}">Meta ${fmt(s.summary?.slotPnlSimSol,4)} / ${fmt(s.profitTargetSol,4)} SOL${s.targetReached?" — atingida, aguardando slots":""}</span>`:"");
     const rest=Math.max(0,Math.round((s.deadlineMs-Date.now())/1000));
-    $("meta").textContent=`Atualizado ${new Date(s.updatedAt).toLocaleTimeString("pt-BR")} · restam ${Math.floor(rest/60)}min${rest%60}s · journal ${s.journalPath}`;
-    $("slots").innerHTML=s.slots.length?s.slots.map(x=>`<div class="card">
+    $("meta").textContent=(ended?"Rodada anterior encerrada · ":"")+`Atualizado ${new Date(s.updatedAt).toLocaleTimeString("pt-BR")} · restam ${Math.floor(rest/60)}min${rest%60}s · journal ${s.journalPath}`;
+    $("slots").innerHTML=ended?"<p>Sem rodada em execução. Os dados abaixo são da última rodada encerrada.</p>":s.slots.length?s.slots.map(x=>`<div class="card">
       <strong>${esc(x.symbol)}</strong> · ${esc(x.profile)} · risco ${x.risk?.tier??"—"}<br>
       PnL <strong class="${cls(x.pnlPct)}">${fmt(x.pnlPct)}%</strong> · idade ${fmt(x.ageMin,1)}min${x.extendedMin?` (+${x.extendedMin}min estendido)`:""}<br>
       Lote ${fmt(x.risk?.lotSol,3)} SOL · TP +${fmt(x.tpPct)}% · SL ${fmt(x.slPct)}%<br>
