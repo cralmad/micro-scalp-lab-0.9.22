@@ -8,7 +8,7 @@
 import { config as loadEnv } from "dotenv";
 import express from "express";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { authorizeUiRequest, SECURITY_HEADERS, validateBind } from "./security.js";
@@ -95,10 +95,13 @@ app.post("/api/scanner/start", (req, res) => {
   res.json({ ok: true, mode, durationMs, endPolicy });
 });
 
-app.post("/api/scanner/stop", (_req, res) => {
+app.post("/api/scanner/stop", (req, res) => {
   if (!child) { res.json({ ok: true, stopped: false }); return; }
-  child.kill("SIGINT");
-  res.json({ ok: true, stopped: true });
+  const closePositions = req.body?.closePositions === true;
+  const dir = join(root, "data-scanner-shadow");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "stop-request.json"), JSON.stringify({ closePositions }));
+  res.json({ ok: true, stopped: true, closePositions });
 });
 
 app.listen(PORT, HOST, () => console.log(`[ui] http://${HOST}:${PORT}`));

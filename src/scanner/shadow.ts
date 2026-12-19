@@ -6,7 +6,7 @@
  * entrado (would_enter) e o retorno forward do sinal. Paper multi-token
  * é a etapa seguinte, com portfólio/posições — fora daqui de propósito.
  */
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   evaluateOpportunity,
@@ -289,6 +289,9 @@ export async function runScannerShadow(
   };
 
   let stopped = false;
+  let stopSell = true; // Parar manual: UI pergunta vender tudo ou hold
+  const stopFile = join(dirname(cfg.journalPath), "stop-request.json");
+  try { rmSync(stopFile, { force: true }); } catch {}
   const onSignal = () => {
     stopped = true;
   };
@@ -771,6 +774,11 @@ export async function runScannerShadow(
 
   while (!stopped && (Date.now() < deadlineMs || (endPolicy === "continue" && slots.size > 0))) {
     const nowMs = Date.now();
+    if (existsSync(stopFile)) {
+      try { stopSell = JSON.parse(readFileSync(stopFile, "utf8")).closePositions !== false; } catch {}
+      journal("parada_manual_solicitada", { closePositions: stopSell }); stopped = true;
+      break;
+    }
     if (!pastDeadline && nowMs >= deadlineMs) {
       pastDeadline = true;
       journal("fim_tempo_rodada", { endPolicy, slotsOpen: slots.size });
@@ -831,7 +839,7 @@ export async function runScannerShadow(
   // sell-all: vende tudo a mercado. hold: não vende, posição fica na carteira.
   // continue: loop só sai com slots vazios; Parar manual vende tudo (segurança).
   const openAtEnd = [...slots.values()];
-  const flatten = stopped || endPolicy === "sell-all";
+  const flatten = stopped ? stopSell : endPolicy === "sell-all";
   if (flatten) checkSlots(Date.now(), stopped ? "parada_manual" : "fim_rodada_vender_tudo");
   else checkSlots(Date.now());
   for (const slot of openAtEnd)
