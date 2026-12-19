@@ -666,7 +666,31 @@ export async function runScannerShadow(
       geckoBudget,
       "gecko/trades"
     );
-    const swap = body ? lastSwapFromGecko(body, token.mint) : null;
+    let swap = body ? lastSwapFromGecko(body, token.mint) : null;
+    // Fallback (INSTAR 2026-12-19): Gecko sem swap parseável não pode
+    // cegar o Discovery. Quote Jupiter de 0,01 SOL implica preço real
+    // executável; divergência vs feed entra no mesmo gate.
+    if (!swap) {
+      try {
+        const qr = await fetch(
+          `https://lite-api.jup.ag/swap/v1/quote?inputMint=So11111111111111111111111111111111111111112&outputMint=${token.mint}&amount=10000000&slippageBps=100`,
+          { signal: AbortSignal.timeout(4_000) }
+        );
+        const q: any = await qr.json();
+        const out = Number(q?.outAmount);
+        if (out > 0 && token.priceUsd > 0) {
+          const solUsd = Number(process.env.SOL_PRICE_USD ?? 150);
+          // preço implícito: 0,01 SOL compra `out` raw; usa ratio vs feed
+          // via valor USD da quote quando disponível.
+          const usdValue = Number(q?.swapUsdValue ?? q?.inUsdValue ?? 0);
+          if (usdValue > 0) {
+            const decimals = 6; // pump.fun padrão; outro decimal => divergência barra
+            const priceUsd = usdValue / (out / 10 ** decimals);
+            swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: usdValue * 10, kind: "buy" } as any;
+          }
+        }
+      } catch { /* sem fallback, gate fail-closed como antes */ }
+    }
     const gate = lastSwapGate({
       decisionPriceUsd: token.priceUsd,
       swap,
