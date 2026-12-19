@@ -163,7 +163,8 @@ export function evaluateKillSwitch(input: KillCheckInput): KillVerdict {
 
   if (
     input.lastImpactPct !== null &&
-    input.lastImpactPct > appConfig.maxImpactPct
+    input.lastImpactPct > appConfig.maxImpactPct &&
+    input.hasOpenInventory !== true
   ) {
     return {
       kill: true,

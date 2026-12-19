@@ -39,6 +39,35 @@ export const ALLOWED_KNOBS = [
   "AUTO_PAPER_SOL_START",
   "AUTO_SINGLE_ROUND",
   "AUTO_ALLOW_REBUYS",
+  "OPP_MIN_VOL10_USD",
+  "OPP_MIN_TREND10_PCT",
+  "OPP_MIN_DIP_PCT",
+  "OPP_MAX_DIP_PCT",
+  "OPP_MIN_SCORE",
+  "OPP_MIN_BURST_VOL_ACCEL",
+  "OPP_MIN_BURST_BUY_PRESSURE",
+  "OPP_STOP_COOLDOWN_MS",
+  "OPP_POST_STOP_MIN_SCORE",
+  "OPP_TP_COOLDOWN_MS",
+  "OPP_WEAK_BURST_MIN_SCORE",
+  "OPP_REQUIRE_VOL_ACCEL_BURST",
+  "OPP_V2",
+  "OPP_MIN_AMPLITUDE_PCT",
+  "OPP_MIN_MICRO_DIP_PCT",
+  "OPP_MAX_MICRO_DIP_PCT",
+  "OPP_MAX_POS_IN_RANGE",
+  "OPP_STRONG_SCORE",
+  "OPP_BUY_SOL",
+  "OPP_BUY_SOL_STRONG",
+  "OPP_TAKE_PROFIT_PCT",
+  "OPP_STOP_LOSS_PCT",
+  "OPP_TIME_STOP_MS",
+  "OPP_TRAILING_ARM_PCT",
+  "OPP_TRAILING_GIVEBACK_PP",
+  "OPP_BREAKEVEN_ARM_PCT",
+  "OPP_BREAKEVEN_FLOOR_PCT",
+  "OPP_REENTRY_WINDOW_MS",
+  "OPP_ALLOW_REBUY",
   "SEED_COST_SOL",
   "SEED_ACCEPT_ESTIMATE",
   "SEED_MID_PAD",
@@ -99,6 +128,35 @@ export const DEFAULT_KNOBS: Record<AllowedKnob, string> = {
   AUTO_PAPER_SOL_START: "0.1",
   AUTO_SINGLE_ROUND: "false",
   AUTO_ALLOW_REBUYS: "false",
+  OPP_MIN_VOL10_USD: "15000",
+  OPP_MIN_TREND10_PCT: "-5",
+  OPP_MIN_DIP_PCT: "5",
+  OPP_MAX_DIP_PCT: "45",
+  OPP_MIN_SCORE: "60",
+  OPP_MIN_BURST_VOL_ACCEL: "0.8",
+  OPP_MIN_BURST_BUY_PRESSURE: "0.55",
+  OPP_STOP_COOLDOWN_MS: "60000",
+  OPP_POST_STOP_MIN_SCORE: "0",
+  OPP_TP_COOLDOWN_MS: "0",
+  OPP_WEAK_BURST_MIN_SCORE: "65",
+  OPP_REQUIRE_VOL_ACCEL_BURST: "true",
+  OPP_V2: "true",
+  OPP_MIN_AMPLITUDE_PCT: "4",
+  OPP_MIN_MICRO_DIP_PCT: "12",
+  OPP_MAX_MICRO_DIP_PCT: "35",
+  OPP_MAX_POS_IN_RANGE: "0.6",
+  OPP_STRONG_SCORE: "75",
+  OPP_BUY_SOL: "0.05",
+  OPP_BUY_SOL_STRONG: "0.1",
+  OPP_TAKE_PROFIT_PCT: "5.5",
+  OPP_STOP_LOSS_PCT: "8",
+  OPP_TIME_STOP_MS: "150000",
+  OPP_TRAILING_ARM_PCT: "8",
+  OPP_TRAILING_GIVEBACK_PP: "4",
+  OPP_BREAKEVEN_ARM_PCT: "4",
+  OPP_BREAKEVEN_FLOOR_PCT: "0.5",
+  OPP_REENTRY_WINDOW_MS: "1800000",
+  OPP_ALLOW_REBUY: "false",
   SEED_COST_SOL: "0",
   SEED_ACCEPT_ESTIMATE: "false",
   SEED_MID_PAD: "1.25",
@@ -175,6 +233,8 @@ export const SAFETY_KNOB_FLOOR: Partial<
   LIVE_EXEC_FAIL_MAX: { fill: "3" },
   LIVE_SELL_COOLDOWN_MS: { fill: "12000" },
   LIVE_SWAP_RETRIES: { fill: "3" },
+  // Calibração paper SAKURA: score 55 era borderline — piso 60 na UI.
+  OPP_MIN_SCORE: { min: 60, fill: "60" },
 };
 
 /** Lista de keys de safety para reset manual. */
@@ -205,7 +265,9 @@ export function sanitizeKnobPayload(
     out.STRATEGY =
       s === "auto" || s === "automatico" || s === "automático"
         ? "auto"
-        : "grid";
+        : ["opportunity", "oportunidade", "sniper", "opp", "vencedor"].includes(s)
+          ? "opportunity"
+          : "grid";
   }
   return out;
 }
@@ -234,6 +296,20 @@ export function validateAutoKnobs(
   };
   const errs = validateMintKnob(knobs);
   const strategy = (knobs.STRATEGY ?? DEFAULT_KNOBS.STRATEGY).toLowerCase();
+  if (strategy === "opportunity") {
+    const buy = num("OPP_BUY_SOL", "0.05");
+    const strong = num("OPP_BUY_SOL_STRONG", "0.1");
+    const maxOp = num("AUTO_MAX_SOL", "0.05");
+    if (!(buy > 0)) errs.push("OPP_BUY_SOL deve ser > 0");
+    if (!(strong >= buy)) errs.push("OPP_BUY_SOL_STRONG deve ser ≥ OPP_BUY_SOL");
+    if (!(maxOp >= buy))
+      errs.push("AUTO_MAX_SOL (teto da operação) deve ser ≥ OPP_BUY_SOL");
+    if (!(num("OPP_MIN_VOL10_USD", "15000") >= 0))
+      errs.push("OPP_MIN_VOL10_USD deve ser ≥ 0");
+    if (!(num("OPP_STOP_LOSS_PCT", "8") > 0))
+      errs.push("OPP_STOP_LOSS_PCT deve ser > 0");
+    return errs;
+  }
   if (strategy !== "auto") return errs;
 
   const buyMin = num("AUTO_BUY_SOL_MIN", "0.01");

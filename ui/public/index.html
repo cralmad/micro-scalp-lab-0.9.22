@@ -85,12 +85,66 @@
             >
               <option value="grid" selected>Grade (manual / DCA)</option>
               <option value="auto">Automático (custo da operação)</option>
+              <option value="opportunity">Oportunidade (padrão vencedor)</option>
             </select>
           </label>
           <p class="hint" id="strategyHint">
             Grade = fatias SELL_%. Auto = queda % vs última compra; vende se
             SOL saída &gt; custo da op.
           </p>
+        </fieldset>
+
+        <fieldset id="oppFields" hidden>
+          <legend>Oportunidade — padrão vencedor (oscilação viva + dip + saída curta)</legend>
+          <p class="hint">Token pode ser lixo; bag não. Entrada só com padrão confirmado; saída TP/SL/time-stop/trailing/breakeven. Teto/reserva/paper no painel Automático. Valide em paper.</p>
+          <label data-tip="Oscilação viva: volume do pool nos últimos 10min. Análise 10d: ≥US$15k.">OPP_MIN_VOL10_USD — Volume mín. 10min (USD)
+            <input name="OPP_MIN_VOL10_USD" type="number" step="1000" title="Oscilação viva: volume do pool nos últimos 10min. Análise 10d: ≥US$15k." />
+          </label>
+          <label data-tip="Abaixo disso é faca caindo — não compra.">OPP_MIN_TREND10_PCT — Tendência mín. 10min (%)
+            <input name="OPP_MIN_TREND10_PCT" type="number" step="0.5" title="Abaixo disso é faca caindo — não compra." />
+          </label>
+          <label data-tip="Entrada em correção, nunca chasing no topo.">OPP_MIN_DIP_PCT — Dip mín. vs topo 10min (%)
+            <input name="OPP_MIN_DIP_PCT" type="number" step="0.5" title="Entrada em correção, nunca chasing no topo." />
+          </label>
+          <label data-tip="Score: volume+dip+tendência+burst de fluxo+estrutura.">OPP_MIN_SCORE — Score mín. (0–100)
+            <input name="OPP_MIN_SCORE" type="number" step="1" title="Score: volume+dip+tendência+burst de fluxo+estrutura." />
+          </label>
+          <label data-tip="Burst mínimo: aceleração de volume 1m OU buy pressure m5. Sem fluxo chegando, não entra.">OPP_MIN_BURST_VOL_ACCEL — Burst volAccel mín. (x)
+            <input name="OPP_MIN_BURST_VOL_ACCEL" type="number" step="0.1" title="Burst mínimo: aceleração de volume 1m OU buy pressure m5." />
+          </label>
+          <label data-tip="0.55 = 55% das txns m5 são compras. Alternativa ao volAccel p/ burst.">OPP_MIN_BURST_BUY_PRESSURE — Burst buy pressure mín. (0–1)
+            <input name="OPP_MIN_BURST_BUY_PRESSURE" type="number" step="0.01" title="0.55 = 55% das txns m5 são compras." />
+          </label>
+          <label data-tip="300000 = 5min sem reentrada após hard stop (anti-vingança).">OPP_STOP_COOLDOWN_MS — Cooldown pós-stop (ms)
+            <input name="OPP_STOP_COOLDOWN_MS" type="number" step="60000" title="300000 = 5min sem reentrada após hard stop." />
+          </label>
+          <label data-tip="1ª reentrada após hard stop só com score reforçado.">OPP_POST_STOP_MIN_SCORE — Score mín. pós-stop
+            <input name="OPP_POST_STOP_MIN_SCORE" type="number" step="1" title="1ª reentrada após hard stop só com score reforçado." />
+          </label>
+          <label data-tip="180000 = 3min sem reentrada após take-profit (anti chasing pós-win).">OPP_TP_COOLDOWN_MS — Cooldown pós-TP (ms)
+            <input name="OPP_TP_COOLDOWN_MS" type="number" step="60000" title="180000 = 3min sem reentrada após take-profit." />
+          </label>
+          <label data-tip="Burst só de buy pressure, sem aceleração de volume, exige score reforçado.">OPP_WEAK_BURST_MIN_SCORE — Score mín. burst fraco
+            <input name="OPP_WEAK_BURST_MIN_SCORE" type="number" step="1" title="Burst só de buy pressure exige score reforçado." />
+          </label>
+          <label data-tip="Acima disso usa OPP_BUY_SOL_STRONG.">OPP_STRONG_SCORE — Score forte (lote maior)
+            <input name="OPP_STRONG_SCORE" type="number" step="1" title="Acima disso usa OPP_BUY_SOL_STRONG." />
+          </label>
+          <label data-tip="Single-shot. Teto da operação: AUTO_MAX_SOL (painel Auto).">OPP_BUY_SOL — Lote padrão (SOL)
+            <input name="OPP_BUY_SOL" type="number" step="0.001" title="Single-shot. Teto da operação: AUTO_MAX_SOL (painel Auto)." />
+          </label>
+          <label data-tip="Só com score forte. Nunca lote de bag.">OPP_BUY_SOL_STRONG — Lote forte (SOL)
+            <input name="OPP_BUY_SOL_STRONG" type="number" step="0.001" title="Só com score forte. Nunca lote de bag." />
+          </label>
+          <label data-tip="Vs custo da operação, já líquido de custos estimados.">OPP_TAKE_PROFIT_PCT — Take-profit líquido (%)
+            <input name="OPP_TAKE_PROFIT_PCT" type="number" step="0.1" title="Vs custo da operação, já líquido de custos estimados." />
+          </label>
+          <label data-tip="Corta antes da cauda (loss mediano histórico −13,9%).">OPP_STOP_LOSS_PCT — Hard stop (%)
+            <input name="OPP_STOP_LOSS_PCT" type="number" step="0.5" title="Corta antes da cauda (loss mediano histórico −13,9%)." />
+          </label>
+          <label data-tip="720000 = 12min. Oportunidade expirou = sai.">OPP_TIME_STOP_MS — Time-stop (ms)
+            <input name="OPP_TIME_STOP_MS" type="number" step="60000" title="720000 = 12min. Oportunidade expirou = sai." />
+          </label>
         </fieldset>
 
         <fieldset id="autoFields" hidden>

@@ -129,13 +129,15 @@ function modeFrom(): Mode {
   throw new Error(`MODE inválido: ${m} (use paper|shadow|live)`);
 }
 
-export type Strategy = "grid" | "auto";
+export type Strategy = "grid" | "auto" | "opportunity";
 
 function strategyFrom(): Strategy {
   const s = (raw("STRATEGY") ?? "grid").toLowerCase();
   if (s === "auto" || s === "automatico" || s === "automático") return "auto";
+  if (["opportunity", "oportunidade", "sniper", "opp", "vencedor"].includes(s))
+    return "opportunity";
   if (s === "grid" || s === "grade" || s === "manual") return "grid";
-  throw new Error(`STRATEGY inválida: ${s} (use grid|auto)`);
+  throw new Error(`STRATEGY inválida: ${s} (use grid|auto|opportunity)`);
 }
 
 function clampSessionMs(ms: number): number {
@@ -159,6 +161,22 @@ export function roundUsd(n: number): number {
 
 const mode = modeFrom();
 const strategy = strategyFrom();
+/**
+ * Padrão vencedor: token da oportunidade é lixo por definição — afrouxa os
+ * defaults de "entrada segura" que matariam o trade (liq/quote/impacto/
+ * round-trip/slippage), SÓ quando o usuário não definiu o valor. O que NÃO
+ * afrouxa: triagem que impede a SAÍDA (freeze/delegate/hook), simulação,
+ * allowlist Jupiter, tetos SOL da operação e as saídas cirúrgicas OPP_*.
+ */
+const isOpp = strategy === "opportunity";
+function oppDefault(name: string, normal: number, loosened: number): number {
+  if (!isOpp) return normal;
+  const v = raw(name);
+  // UI injeta os defaults legados como env: valor == legado conta como ausente.
+  // P/ forçar mais rigor no opp, defina um valor diferente do legado.
+  if (v === undefined || Number(v) === normal) return loosened;
+  return normal;
+}
 const tradeMin = num("TRADE_USD_MIN", 1);
 /**
  * Teto USD por ordem (live + Auto). Default $2 (seguro).
@@ -351,6 +369,67 @@ export const appConfig = {
    */
   autoAllowRebuys: bool("AUTO_ALLOW_REBUYS", false),
   /**
+   * OPPORTUNITY (padrão vencedor): entrada só com oscilação viva + dip.
+   * Defaults da análise 10d; todos configuráveis OPP_*.
+   */
+  oppMinVol10Usd: Math.max(0, num("OPP_MIN_VOL10_USD", 15_000)),
+  oppMinTrend10Pct: num("OPP_MIN_TREND10_PCT", -5),
+  oppMinDipPct: Math.max(0, num("OPP_MIN_DIP_PCT", 5)),
+  oppMaxDipPct: Math.max(5, num("OPP_MAX_DIP_PCT", 45)),
+  oppMinScore: Math.min(100, Math.max(0, num("OPP_MIN_SCORE", 60))),
+  oppStrongScore: Math.min(100, Math.max(0, num("OPP_STRONG_SCORE", 75))),
+  /** Burst mínimo de entrada: volAccel1m ≥ 0.8x OU buy pressure m5 ≥ 55%. */
+  oppMinBurstVolAccel: Math.max(0, num("OPP_MIN_BURST_VOL_ACCEL", 0.8)),
+  oppMinBurstBuyPressure: Math.min(
+    1,
+    Math.max(0, num("OPP_MIN_BURST_BUY_PRESSURE", 0.55))
+  ),
+  /** Pós hard-stop: cooldown sem reentrada + score mínimo p/ reentrar. */
+  oppStopCooldownMs: Math.max(
+    0,
+    Math.floor(num("OPP_STOP_COOLDOWN_MS", 60_000))
+  ),
+  oppPostStopMinScore: Math.min(
+    100,
+    Math.max(0, num("OPP_POST_STOP_MIN_SCORE", 0))
+  ),
+  /** Pós take-profit: cooldown anti chasing pós-win (paper LUIGI T3). */
+  oppTpCooldownMs: Math.max(
+    0,
+    Math.floor(num("OPP_TP_COOLDOWN_MS", 0))
+  ),
+  /** Score mínimo c/ burst só de buy pressure (sem aceleração de volume). */
+  oppWeakBurstMinScore: Math.min(
+    100,
+    Math.max(0, num("OPP_WEAK_BURST_MIN_SCORE", 65))
+  ),
+  /** Burst só por aceleração de volume (buy pressure anti-preditiva). */
+  oppRequireVolAccelBurst: bool("OPP_REQUIRE_VOL_ACCEL_BURST", true),
+  /** V2: repetição frenética, gates físicos, sem score/cooldown longo. */
+  oppV2: bool("OPP_V2", true),
+  oppMinAmplitudePct: Math.max(0, num("OPP_MIN_AMPLITUDE_PCT", 4)),
+  oppMinMicroDipPct: Math.max(0, num("OPP_MIN_MICRO_DIP_PCT", 12)),
+  oppMaxMicroDipPct: Math.max(5, num("OPP_MAX_MICRO_DIP_PCT", 35)),
+  oppMaxPosInRange: Math.min(1, Math.max(0, num("OPP_MAX_POS_IN_RANGE", 0.6))),
+  /** Lote padrão / lote forte (score alto). Teto duro continua AUTO_MAX_SOL. */
+  oppBuySol: Math.max(0.001, num("OPP_BUY_SOL", 0.05)),
+  oppBuySolStrong: Math.max(0.001, num("OPP_BUY_SOL_STRONG", 0.1)),
+  /** Saídas cirúrgicas (% líquido vs custo da operação). */
+  oppTakeProfitPct: Math.max(0.5, num("OPP_TAKE_PROFIT_PCT", 5.5)),
+  oppStopLossPct: Math.max(1, num("OPP_STOP_LOSS_PCT", 8)),
+  oppTimeStopMs: Math.max(0, Math.floor(num("OPP_TIME_STOP_MS", 150_000))),
+  oppTrailingArmPct: Math.max(1, num("OPP_TRAILING_ARM_PCT", 8)),
+  oppTrailingGivebackPp: Math.max(0.5, num("OPP_TRAILING_GIVEBACK_PP", 4)),
+  oppBreakevenArmPct: Math.max(0.5, num("OPP_BREAKEVEN_ARM_PCT", 4)),
+  oppBreakevenFloorPct: num("OPP_BREAKEVEN_FLOOR_PCT", 0.5),
+  /** Reentrada no mesmo mint: janela viva pós-flat (ms). 0 = sem limite. */
+  oppReentryWindowMs: Math.max(
+    0,
+    Math.floor(num("OPP_REENTRY_WINDOW_MS", 30 * 60_000))
+  ),
+  /** Recompra no modo opp: OFF por padrão (single-shot; DCA não salvou). */
+  oppAllowRebuy: bool("OPP_ALLOW_REBUY", false),
+  /**
    * Seed/manual: piso de custo SOL confirmado pelo operador.
    * Se >0 → max(estimado, este) e libera sell (trust).
    */
@@ -380,20 +459,32 @@ export const appConfig = {
    */
   sellRiseByLevel,
   /** Liquidez mínima USD — abaixo disso: kill-switch. */
-  minLiqUsd: num("MIN_LIQ_USD", 8_000),
+  minLiqUsd: num("MIN_LIQ_USD", oppDefault("MIN_LIQ_USD", 8_000, 1_500)),
   /**
    * Reserva SOL (quote) mínima do pool — kill `min_quote_sol`.
    * UI/env: `KILL_MIN_QUOTE_SOL` (alias legado `MIN_QUOTE_SOL`). Default 30.
    * É SOL do lado quote do pool, **não** USD.
    */
-  minQuoteSol: Math.max(0, numAlias("KILL_MIN_QUOTE_SOL", "MIN_QUOTE_SOL", 30)),
+  minQuoteSol: Math.max(
+    0,
+    numAlias(
+      "KILL_MIN_QUOTE_SOL",
+      "MIN_QUOTE_SOL",
+      isOpp &&
+        (raw("KILL_MIN_QUOTE_SOL") === undefined ||
+          Number(raw("KILL_MIN_QUOTE_SOL")) === 30) &&
+        raw("MIN_QUOTE_SOL") === undefined
+        ? 5
+        : 30
+    )
+  ),
   /** Queda % de liquidez que dispara kill (ex. 25 = −25%). */
   liqDropPct: num("LIQ_DROP_PCT", 25),
   liqDropWindowMs: num("LIQ_DROP_WINDOW_MS", 30_000),
   maxDrawdownUsd,
-  maxLossesStreak: num("MAX_LOSSES_STREAK", 3),
-  maxImpactPct: num("MAX_IMPACT_PCT", 1.0),
-  maxSlippageBps: num("MAX_SLIPPAGE_BPS", 100),
+  maxLossesStreak: num("MAX_LOSSES_STREAK", oppDefault("MAX_LOSSES_STREAK", 3, 6)),
+  maxImpactPct: num("MAX_IMPACT_PCT", oppDefault("MAX_IMPACT_PCT", 1.0, 3.0)),
+  maxSlippageBps: num("MAX_SLIPPAGE_BPS", oppDefault("MAX_SLIPPAGE_BPS", 100, 300)),
   /** Deadline de fetch externo (ms). */
   httpTimeoutMs: Math.max(100, Math.floor(num("HTTP_TIMEOUT_MS", 8_000))),
   /** Idade máxima de tick p/ comprar (ms); acima = stale, só sell/hold. */
@@ -411,7 +502,7 @@ export const appConfig = {
   /** Override explícito p/ mint com freeze/permanent-delegate/transfer-hook/frozen. */
   allowRiskyMint: bool("ALLOW_RISKY_MINT", false),
   /** Perda máx. estimada no round-trip Jupiter antes da 1ª compra live (%). */
-  roundTripMaxLossPct: Math.max(0, num("ROUND_TRIP_MAX_LOSS_PCT", 10)),
+  roundTripMaxLossPct: Math.max(0, num("ROUND_TRIP_MAX_LOSS_PCT", oppDefault("ROUND_TRIP_MAX_LOSS_PCT", 10, 15))),
   /** Desliga round-trip pré-compra live (não recomendado). */
   skipRoundTripCheck: bool("SKIP_ROUND_TRIP_CHECK", false),
   /** Permite host Jupiter fora da allowlist HTTPS (não recomendado). */
@@ -487,9 +578,9 @@ export const appConfig = {
   feeFloorPct: num("FEE_FLOOR_PCT", 5.9),
   bePct: num("BE_PCT", num("FEE_FLOOR_PCT", 5.9)),
   /** Fee venue modelada por lado (PumpSwap mcap baixa = 1,25%). */
-  venueFeePct: num("VENUE_FEE_PCT", 1.25),
+  venueFeePct: num("VENUE_FEE_PCT", oppDefault("VENUE_FEE_PCT", 1.25, 0.35)),
   /** Slip modelo por lado (%). */
-  modelSlipPct: num("MODEL_SLIP_PCT", 0.4),
+  modelSlipPct: num("MODEL_SLIP_PCT", oppDefault("MODEL_SLIP_PCT", 0.4, 0.3)),
   /** Fonte de preço: dexscreener | geckoterminal | jupiter */
   priceSource: (str("PRICE_SOURCE", "dexscreener").toLowerCase() as
     | "dexscreener"
@@ -655,6 +746,22 @@ export function formatAutoSummary(): string {
   );
 }
 
+/** Resumo do modo Opportunity (padrão vencedor). */
+export function formatOpportunitySummary(): string {
+  const c = appConfig;
+  return (
+    `OPP vol10≥$${c.oppMinVol10Usd} trend10>${c.oppMinTrend10Pct}% dip ${c.oppMinDipPct}–${c.oppMaxDipPct}% ` +
+    `score≥${c.oppMinScore} (forte≥${c.oppStrongScore}) | lote ${c.oppBuySol}/${c.oppBuySolStrong} SOL tetoOp=${c.autoMaxSol} | ` +
+    `TP +${c.oppTakeProfitPct}% SL −${c.oppStopLossPct}% time-stop ${Math.round(c.oppTimeStopMs / 1000)}s ` +
+    `trailing arma +${c.oppTrailingArmPct}%/−${c.oppTrailingGivebackPp}pp BE arma +${c.oppBreakevenArmPct}% | ` +
+    `burst volAccel≥${c.oppMinBurstVolAccel}x ou buyPress≥${Math.round(c.oppMinBurstBuyPressure * 100)}% | ` +
+    `pós-stop cooldown ${Math.round(c.oppStopCooldownMs / 60000)}min + score≥${c.oppPostStopMinScore} | ` +
+    `pós-TP cooldown ${Math.round(c.oppTpCooldownMs / 60000)}min | burst fraco score≥${c.oppWeakBurstMinScore} | ` +
+    `rebuy=${c.oppAllowRebuy ? "ON" : "OFF"} reentrada≤${Math.round(c.oppReentryWindowMs / 60000)}min | ` +
+    `defaults afrouxados: MIN_LIQ=$${c.minLiqUsd} MIN_QUOTE=${c.minQuoteSol}SOL IMPACT≤${c.maxImpactPct}% SLIP=${c.maxSlippageBps}bps`
+  );
+}
+
 /**
  * Converte SOL → USD p/ fills. Em live, clamp a TRADE_USD_MAX (default $2).
  * Auto não usa TRADE_USD_MIN (trabalha em SOL).
@@ -666,7 +773,13 @@ export function autoSolToNotionalUsd(solAmount: number): number {
     throw new Error(`auto notional inválido: ${solAmount} SOL`);
   }
   const maxUsd = appConfig.tradeUsdMax;
-  if (appConfig.mode === "live" && usd > maxUsd) {
+  // Opportunity: teto é em SOL (OPP_BUY_SOL*/AUTO_MAX_SOL), não TRADE_USD_MAX —
+  // senão o clamp USD cortaria o lote do padrão (0,05 SOL) silenciosamente.
+  if (
+    appConfig.strategy !== "opportunity" &&
+    appConfig.mode === "live" &&
+    usd > maxUsd
+  ) {
     console.warn(
       `[config] auto ${solAmount} SOL ≈ $${usd} > TRADE_USD_MAX $${maxUsd} — clamp ↓`
     );
@@ -727,7 +840,21 @@ export function assertModeSafe(): void {
   if (appConfig.strategy === "grid" && appConfig.rebuyLadder.length === 0) {
     console.warn("[aviso] Nenhuma REBUY_* definida — só lote inicial.");
   }
-  if (appConfig.strategy === "auto") {
+  if (appConfig.strategy === "opportunity") {
+    if (appConfig.oppBuySolStrong < appConfig.oppBuySol) {
+      throw new Error("OPP_BUY_SOL_STRONG deve ser ≥ OPP_BUY_SOL");
+    }
+    if (appConfig.oppBuySol > appConfig.autoMaxSol) {
+      console.warn(
+        `[config] OPP_BUY_SOL=${appConfig.oppBuySol} > AUTO_MAX_SOL=${appConfig.autoMaxSol} — lote será cortado pelo teto da operação`
+      );
+    }
+    console.warn(
+      "[aviso] STRATEGY=opportunity (padrão vencedor): entrada afrouxada p/ token lixo com oscilação viva; " +
+        "proteção migra p/ saída cirúrgica (TP/SL/time-stop/trailing) + tetos SOL. Valide em paper antes de live."
+    );
+  }
+  if (appConfig.strategy === "auto" || appConfig.strategy === "opportunity") {
     if (appConfig.autoBuySolMax < appConfig.autoBuySolMin) {
       throw new Error("AUTO_BUY_SOL_MAX deve ser ≥ AUTO_BUY_SOL_MIN");
     }

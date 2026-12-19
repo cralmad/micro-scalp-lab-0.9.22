@@ -9,7 +9,12 @@ interface DexPair {
   pairAddress?: string;
   priceUsd?: string;
   liquidity?: { usd?: number; base?: number; quote?: number };
-  volume?: { h1?: number };
+  volume?: { m5?: number; h1?: number; h6?: number; h24?: number };
+  txns?: {
+    m5?: { buys?: number; sells?: number };
+    h1?: { buys?: number; sells?: number };
+  };
+  priceChange?: { m5?: number; h1?: number; h6?: number; h24?: number };
   baseToken?: { symbol?: string; address?: string };
   quoteToken?: { symbol?: string; address?: string };
 }
@@ -59,6 +64,15 @@ function tickFromPair(pair: DexPair): MarketTick {
     liquidityKnown: liquidityUsd > 0,
     quoteReserveSol,
     volumeH1Usd: typeof pair.volume?.h1 === "number" ? pair.volume.h1 : null,
+    volumeM5Usd: typeof pair.volume?.m5 === "number" ? pair.volume.m5 : null,
+    buysM5: typeof pair.txns?.m5?.buys === "number" ? pair.txns.m5.buys : null,
+    sellsM5: typeof pair.txns?.m5?.sells === "number" ? pair.txns.m5.sells : null,
+    buysH1: typeof pair.txns?.h1?.buys === "number" ? pair.txns.h1.buys : null,
+    sellsH1: typeof pair.txns?.h1?.sells === "number" ? pair.txns.h1.sells : null,
+    priceChangeM5Pct:
+      typeof pair.priceChange?.m5 === "number" ? pair.priceChange.m5 : null,
+    priceChangeH1Pct:
+      typeof pair.priceChange?.h1 === "number" ? pair.priceChange.h1 : null,
     pairAddress: pair.pairAddress ?? null,
     source: "dexscreener",
   };

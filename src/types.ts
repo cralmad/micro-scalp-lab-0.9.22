@@ -30,6 +30,14 @@ export interface MarketTick {
   stale?: boolean;
   quoteReserveSol: number | null;
   volumeH1Usd: number | null;
+  /** Fluxo DexScreener (padrão vencedor / burst). null = fonte sem o dado. */
+  volumeM5Usd?: number | null;
+  buysM5?: number | null;
+  sellsM5?: number | null;
+  buysH1?: number | null;
+  sellsH1?: number | null;
+  priceChangeM5Pct?: number | null;
+  priceChangeH1Pct?: number | null;
   pairAddress: string | null;
   source: "dexscreener" | "geckoterminal" | "jupiter" | "jupiter-price";
 }
