@@ -238,8 +238,11 @@ export async function runScannerShadow(
       // Salto de preço sem TP proporcional = pool drenando: sair já,
       // antes de virar preço artificial sem rota (GEN 2026-12-19).
       else if (pnlPct > Math.max(25, slot.tpPct * 4)) reason = "salto_preco_suspeito_drenagem";
-      else if (pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
-      else if (pnlPct >= Math.max(slot.tpPct - Math.floor(ageMin / 3) * 0.5, 1)) reason = "take_profit";
+      // Guarda pós-entrada: TP/SL só com preço fresco e idade mínima,
+      // senão divergência feed×fill dispara saída instantânea (copycat
+      // OSTR 2026-12-19: TP idade 0, real negativo).
+      else if (ageMin * 60 >= 20 && priceAgeMs <= 30_000 && pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
+      else if (ageMin * 60 >= 20 && priceAgeMs <= 30_000 && pnlPct >= Math.max(slot.tpPct - Math.floor(ageMin / 3) * 0.5, 1)) reason = "take_profit";
       else if (ageMin >= 30) reason = "exposicao_maxima_30min";
       else if (ageMin >= slot.risk.maxExposureMin + slot.extendedMin) {
         // Adriano: tempo não é motivo; sair só com lateral-para-baixo
