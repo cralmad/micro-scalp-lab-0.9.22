@@ -138,7 +138,7 @@ export async function runScannerShadow(
     symbol: string; mint: string; pool: string; profile: string;
     entryPriceUsd: number; entryLiquidityUsd: number; openedAtMs: number;
     tpPct: number; slPct: number; risk: RiskAssessment;
-    samples: { t: number; pnl: number }[]; extendedMin: number; tokensRaw?: string;
+    samples: { t: number; pnl: number }[]; extendedMin: number; tokensRaw?: string; buyCostSol?: number;
   }
   const slots = new Map<string, Slot>();
   /** Vendas live em voo: o processo só encerra depois de todas resolverem. */
@@ -223,9 +223,15 @@ export async function runScannerShadow(
                 notionalUsd: slot.risk.lotSol * solPx, tokensRaw: slot.tokensRaw,
                 reason: `scanner_slot_${reason}`,
               });
+              const pnlRealSol = sell.ok && slot.buyCostSol != null && sell.fill?.costSol != null
+                ? sell.fill.costSol - slot.buyCostSol : null;
+              if (pnlRealSol != null && !sell.dryRun) {
+                summary.slotPnlSimSol += pnlRealSol - pnlSol; // estimativa -> real on-chain
+              }
               journal(sell.ok ? "live_sell" : "live_sell_failed", {
                 symbol: slot.symbol, mint: slot.mint, reason, attempt,
                 signature: sell.signature, dryRun: sell.dryRun, error: sell.error,
+                pnlRealSol, buyCostSol: slot.buyCostSol, sellNetSol: sell.fill?.costSol,
               });
               if (sell.ok) return;
             } catch (err) {
@@ -683,6 +689,7 @@ export async function runScannerShadow(
     entriesInFlight++;
     let liveTokensRaw: string | undefined;
     let entryPriceUsd = swap.priceUsd;
+    let buyCostSol: number | undefined;
     if (cfg.live) {
       if (process.env.SCANNER_LIVE_CONFIRM !== "1") {
         journal("live_blocked", { symbol: token.symbol, mint: token.mint, reason: "SCANNER_LIVE_CONFIRM!=1" });
@@ -701,6 +708,7 @@ export async function runScannerShadow(
       if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return; }
       liveTokensRaw = buy.fill?.tokensRaw;
       if (buy.fill?.fillUsd && buy.fill.fillUsd > 0) entryPriceUsd = buy.fill.fillUsd;
+      buyCostSol = buy.fill?.costSol;
     }
     entriesInFlight--;
     if (targetReached || pastDeadline || stopped) {
@@ -722,7 +730,7 @@ export async function runScannerShadow(
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       entryPriceUsd, entryLiquidityUsd: token.liquidityUsd,
       openedAtMs: Date.now(), tpPct: tpsl.tp,
-      slPct: tpsl.sl * risk.slMultiplier, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw,
+      slPct: tpsl.sl * risk.slMultiplier, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw, buyCostSol,
     });
     summary.slotsOpened++;
     journal("slot_occupied", {
