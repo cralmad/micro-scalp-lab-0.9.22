@@ -93,13 +93,23 @@ app.post("/api/scanner/start", (req, res) => {
     env.SCANNER_LIVE_CONFIRM = "1";
     env.LIVE_DRY_RUN = mode === "live-dry" ? "true" : "false";
   }
+  const lockPath = join(root, "data-scanner-shadow", "scanner.lock");
+  mkdirSync(join(root, "data-scanner-shadow"), { recursive: true });
+  if (existsSync(lockPath)) {
+    const pid = Number(readFileSync(lockPath, "utf8"));
+    let alive = false;
+    try { process.kill(pid, 0); alive = pid > 0; } catch { alive = false; }
+    if (alive) { res.status(409).json({ ok: false, error: `scanner já rodando (pid ${pid})` }); return; }
+  }
   // Node direto (sem npx): o SIGINT do Parar precisa chegar ao scanner
   // p/ ele fechar os slots e vender posições live antes de sair.
   child = spawn(process.execPath,
     [join(root, "node_modules", "tsx", "dist", "cli.mjs"), ...args],
     { cwd: root, env, stdio: "inherit" });
   childMode = mode;
-  child.on("exit", () => { child = null; childMode = null; });
+  if (child.pid) writeFileSync(lockPath, String(child.pid));
+  child.on("error", (err) => { console.error("[ui] spawn falhou", err); child = null; childMode = null; });
+  child.on("exit", () => { child = null; childMode = null; try { writeFileSync(lockPath, "0"); } catch {} });
   res.json({ ok: true, mode, durationMs, endPolicy });
 });
 

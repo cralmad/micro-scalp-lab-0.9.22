@@ -314,7 +314,7 @@ export async function runScannerShadow(
   };
 
   let stopped = false;
-  let stopSell = true; // Parar manual: UI pergunta vender tudo ou hold
+  let stopSell = false; // Ctrl+C = hold; vender só pela confirmação da UI
   const stopFile = join(dirname(cfg.journalPath), "stop-request.json");
   try { rmSync(stopFile, { force: true }); } catch {}
   const onSignal = () => {
