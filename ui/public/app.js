@@ -31,8 +31,9 @@ async function tick(){
     if(!s){$("meta").textContent="Nenhuma rodada registrada. Rode: npm run scanner:shadow -- --duration-ms 1800000 --watchlist 12 --paper";return;}
     const stale=(Date.now()-new Date(s.updatedAt).getTime())>15000;
     const ended=!s.running||stale;
-    $("badges").innerHTML=
-      `<span class="badge2 ${s.running&&!stale?"paper":"off"}">${s.running&&!stale?"● RODANDO":"○ PARADO"}</span>`+
+    $("badges").innerHTML=ended
+      ? `<span class="badge2 off">○ PARADO</span><span class="badge2">Última rodada: ${esc(s.mode)}${s.dryRun?" dry-run":""}</span>`
+      : `<span class="badge2 paper">● RODANDO</span>`+
       `<span class="badge2 ${s.mode==="live"?"live":"paper"}">${s.mode.toUpperCase()}</span>`+
       (s.mode==="live"?`<span class="badge2 ${s.dryRun?"dry":"live"}">${s.dryRun?"DRY-RUN (não envia)":"LIVE REAL"}</span>`:"")+
       `<span class="badge2">Discovery ${s.discoveryPaused?"PAUSADO (slots cheios)":"buscando"}</span>`+
