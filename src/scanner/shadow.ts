@@ -729,7 +729,8 @@ export async function runScannerShadow(
     // overhead real da compra (rent ATA/taxas) + custo estimado da venda,
     // senão TP vira prejuízo (GEN 2026-12-19: +2,22% preço = -0,000254 SOL).
     const buyOverheadSol = buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : 0.0016;
-    const dragPct = ((buyOverheadSol + risk.lotSol * 0.008) / risk.lotSol) * 100;
+    const sellCostPct = 0.8 + Math.min(3, (risk.lotSol * 150 / Math.max(1, token.liquidityUsd)) * 100);
+    const dragPct = (buyOverheadSol / risk.lotSol) * 100 + sellCostPct;
     const tpPctNet = tpsl.tp + dragPct;
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,

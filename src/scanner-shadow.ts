@@ -9,7 +9,19 @@
  * SCAN_CANDLE_MS, SCAN_GECKO_BUDGET_PER_MIN, SCAN_DEX_BUDGET_PER_MIN,
  * SCAN_MIN_LIQ_USD, SCAN_MIN_VOL_M5_USD, SCAN_JOURNAL + OPP_* da strategy.
  */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { runScannerShadow } from "./scanner/shadow.js";
+
+mkdirSync("data-scanner-shadow", { recursive: true });
+const lockPath = "data-scanner-shadow/scanner.lock";
+if (existsSync(lockPath)) {
+  const pid = Number(readFileSync(lockPath, "utf8"));
+  let alive = false;
+  try { process.kill(pid, 0); alive = pid > 0 && pid !== process.pid; } catch { alive = false; }
+  if (alive) { console.error(`[scanner] já rodando (pid ${pid}) — recusando segundo executor`); process.exit(1); }
+}
+writeFileSync(lockPath, String(process.pid));
+process.on("exit", () => { try { writeFileSync(lockPath, "0"); } catch {} });
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name);
