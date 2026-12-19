@@ -138,7 +138,7 @@ export async function runScannerShadow(
     symbol: string; mint: string; pool: string; profile: string;
     entryPriceUsd: number; entryLiquidityUsd: number; openedAtMs: number;
     tpPct: number; slPct: number; risk: RiskAssessment;
-    samples: { t: number; pnl: number }[]; extendedMin: number; tokensRaw?: string; buyCostSol?: number;
+    samples: { t: number; pnl: number }[]; extendedMin: number; tokensRaw?: string; buyCostSol?: number; entryLiquiditySource?: string;
     /** Saldo raw do mint ANTES da compra: baseline p/ resolver tokensRaw por delta. */
     balBeforeRaw?: string; liveDryRun?: boolean;
   }
@@ -196,7 +196,7 @@ export async function runScannerShadow(
       const token = watch.get(slot.mint);
       const ageMin = (nowMs - slot.openedAtMs) / 60_000;
       const pnlPct = price ? (price / slot.entryPriceUsd - 1) * 100 : 0;
-      const liqDropPct = token && slot.entryLiquidityUsd > 0
+      const liqDropPct = token && slot.entryLiquidityUsd > 0 && token.liquiditySource === slot.entryLiquiditySource
         ? (1 - token.liquidityUsd / slot.entryLiquidityUsd) * 100 : 0;
       slot.samples.push({ t: nowMs, pnl: pnlPct });
       if (slot.samples.length > 400) slot.samples.shift();
@@ -703,10 +703,11 @@ export async function runScannerShadow(
     try {
       const r = await fetch(`https://lite-api.jup.ag/tokens/v2/search?query=${token.mint}`, { signal: AbortSignal.timeout(4_000) });
       const j: any = await r.json();
-      jupiterSus = j?.[0]?.audit?.isSus === true;
-      topHoldersPct = j?.[0]?.audit?.topHoldersPercentage ?? null;
-      devBalancePct = j?.[0]?.audit?.devBalancePercentage ?? null;
-      organicScore = j?.[0]?.organicScore ?? null;
+      const item = Array.isArray(j) ? j.find((x: any) => x?.id === token.mint) : null;
+      jupiterSus = item?.audit?.isSus === true;
+      topHoldersPct = item?.audit?.topHoldersPercentage ?? null;
+      devBalancePct = item?.audit?.devBalancePercentage ?? null;
+      organicScore = item?.organicScore ?? null;
     } catch { /* sem Jupiter, risco segue pelos outros fatores */ }
     // Suplantador é ratoeira sem saída (Adriano): fator de ELIMINAÇÃO,
     // exceção à regra de regular sem excluir.
@@ -812,7 +813,7 @@ export async function runScannerShadow(
     const tpPctNet = tpsl.tp + dragPct;
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
-      entryPriceUsd, entryLiquidityUsd: token.liquidityUsd,
+      entryPriceUsd, entryLiquidityUsd: token.liquidityUsd, entryLiquiditySource: token.liquiditySource,
       openedAtMs: Date.now(), tpPct: tpPctNet,
       slPct: tpsl.sl * risk.slMultiplier, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw, buyCostSol,
       balBeforeRaw, liveDryRun,
