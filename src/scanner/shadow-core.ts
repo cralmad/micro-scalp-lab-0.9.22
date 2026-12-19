@@ -602,5 +602,6 @@ export function nascimentoProfile(flow: {
   const txns = buys + sells;
   const chg = flow.priceChangeM5Pct ?? 0;
   return vol >= 10_000 && txns >= 250 && liquidityUsd >= 8_000 &&
-    buys / Math.max(1, txns) >= 0.48 && chg >= -30 && chg <= 40; // ANY: vol10,3k/tend-16,9% rendeu +15,8% na carteira
+    buys / Math.max(1, txns) >= 0.48 && chg >= -30 && chg <= 40 &&
+    Math.abs(chg) >= 3; // oscilação mínima: FRONTIER ampl 0,4% não é oportunidade (Adriano)
 }
