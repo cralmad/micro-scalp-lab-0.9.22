@@ -236,6 +236,7 @@ let oppPostStopGuard = false;
 let oppLastTpAtMs = 0;
 /** Perfil da oportunidade do episódio atual (saídas/recompra por perfil). */
 let oppProfile: OpportunityProfile = "oscilante";
+let oppStopLossPct = 4;
 /** Wins seguidos na sessão (escala lote no perfil frenético). */
 let oppWinStreak = 0;
 let oppSolPriceRefreshedAtMs = 0;
@@ -2333,7 +2334,7 @@ async function runAutoTick(
         heldMs: oldestHeldMs(),
         cfg: {
           takeProfitPct: PROFILE_PARAMS[oppProfile].takeProfitPct,
-          stopLossPct: PROFILE_PARAMS[oppProfile].stopLossPct,
+          stopLossPct: oppStopLossPct,
           timeStopMs: PROFILE_PARAMS[oppProfile].timeStopMs,
           trailingArmPct: appConfig.oppTrailingArmPct,
           trailingGivebackPp: appConfig.oppTrailingGivebackPp,
@@ -2461,6 +2462,7 @@ async function runAutoTick(
           return;
         }
         oppProfile = verdict.profile;
+        oppStopLossPct = verdict.stopLossPct;
         const scale =
           PROFILE_PARAMS[oppProfile].lotScaleOnWin && oppWinStreak > 0
             ? Math.min(2, 1 + 0.5 * oppWinStreak)

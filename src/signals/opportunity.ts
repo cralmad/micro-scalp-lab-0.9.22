@@ -75,7 +75,13 @@ export interface OpportunityVerdict {
     amplitudePct: number;
     microDip3Pct: number;
     posInRange: number;
+    trend1Pct: number;
+    trend5Pct: number;
+    trend15Pct: number | null;
+    efficiency3: number;
   };
+  /** Stop calibrado p/ este episódio (amplitude no frenético c/ 15m a favor). */
+  stopLossPct: number;
   detail: string;
 }
 
@@ -105,7 +111,9 @@ export function evaluateOpportunity(
         volAccel3m: null, buyPressureM5: null, txnAccel: null,
         greenStreak: 0, higherLows: false, velocity5mPct: null,
         amplitudePct: 0, microDip3Pct: 0, posInRange: 0,
+        trend1Pct: 0, trend5Pct: 0, trend15Pct: null, efficiency3: 0,
       },
+      stopLossPct: 4,
       detail: "sem histórico 1m suficiente p/ padrão vencedor",
     };
   }
@@ -167,6 +175,19 @@ export function evaluateOpportunity(
   const microDip3Pct = (1 - last.close / high3) * 100;
   const posInRange =
     high10 > low10 ? (last.close - low10) / (high10 - low10) : 0.5;
+  // Tendência 1/5/15min + lateralidade (observações Adriano 2026-12-18;
+  // ticks v2.2: eficiência3<0,20 em 4/5 losses vs 1/4 wins; wins AGI com
+  // 15m +25..44%; losses BAWK repique c/ 15m -23%).
+  const ago = (n: number) => candles[candles.length - 1 - n];
+  const trend1Pct = ago(1) ? (last.close / ago(1)!.close - 1) * 100 : 0;
+  const trend5Pct = ago(5) ? (last.close / ago(5)!.close - 1) * 100 : trend10Pct;
+  const trend15Pct = ago(15) ? (last.close / ago(15)!.close - 1) * 100 : null;
+  const tail = candles.slice(-4);
+  let path = 0;
+  for (let i = 1; i < tail.length; i++)
+    path += Math.abs(Math.log(tail[i]!.close / tail[i - 1]!.close));
+  const efficiency3 =
+    path > 0 ? Math.abs(Math.log(last.close / tail[0]!.close)) / path : 0;
 
   if (cfg.v2) {
     if (vol10 < cfg.minVol10Usd)
@@ -175,9 +196,12 @@ export function evaluateOpportunity(
       fails.push(
         `amplitude ${amplitudePct.toFixed(1)}% < ${cfg.minAmplitudePct}% (sem oscilação frenética)`
       );
-    if (microDip3Pct < cfg.minMicroDipPct)
+    const profNow = classifyProfile({ amplitudePct, range10Pct, vol10Usd: vol10 });
+    const minDip =
+      profNow === "frenetico" ? Math.min(cfg.minMicroDipPct, 6) : cfg.minMicroDipPct;
+    if (microDip3Pct < minDip)
       fails.push(
-        `micro-dip3 ${microDip3Pct.toFixed(1)}% < ${cfg.minMicroDipPct}% (chasing topo local)`
+        `micro-dip3 ${microDip3Pct.toFixed(1)}% < ${minDip}% (chasing topo local, perfil ${profNow})`
       );
     if (microDip3Pct > cfg.maxMicroDipPct)
       fails.push(
@@ -189,6 +213,11 @@ export function evaluateOpportunity(
       );
     if (trend10Pct <= -12)
       fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ -12% (faca)`);
+    if (trend15Pct != null && trend15Pct <= -15)
+      fails.push(`tendência15m ${trend15Pct.toFixed(1)}% ≤ -15% (repique em queda maior)`);
+    const freneticoAlta = profNow === "frenetico" && (trend15Pct ?? 0) > 20;
+    if (efficiency3 < 0.2 && !freneticoAlta)
+      fails.push(`lateral 1m eficiência3=${efficiency3.toFixed(2)} < 0,20 (aguardar direção)`);
   } else {
     // Hard gates v1 (legado).
     if (vol10 < cfg.minVol10Usd)
@@ -269,6 +298,10 @@ export function evaluateOpportunity(
     amplitudePct,
     microDip3Pct,
     posInRange,
+    trend1Pct,
+    trend5Pct,
+    trend15Pct,
+    efficiency3,
   };
   const detail =
     `opp score=${score} vol10=$${vol10.toFixed(0)} trend10=${trend10Pct.toFixed(1)}% ` +
@@ -276,10 +309,17 @@ export function evaluateOpportunity(
     `volAccel=${volAccel1m?.toFixed(2) ?? "—"}x txnAccel=${txnAccel?.toFixed(2) ?? "—"}x ` +
     `buyPress=${buyPressureM5 != null ? (buyPressureM5 * 100).toFixed(0) + "%" : "—"} ` +
     `green=${greenStreak} HL=${higherLows ? "sim" : "não"} ` +
-    `ampl=${amplitudePct.toFixed(1)}% microDip3=-${microDip3Pct.toFixed(1)}% pos=${posInRange.toFixed(2)}` +
+    `ampl=${amplitudePct.toFixed(1)}% microDip3=-${microDip3Pct.toFixed(1)}% pos=${posInRange.toFixed(2)} ` +
+    `t1=${trend1Pct.toFixed(1)}% t5=${trend5Pct.toFixed(1)}% t15=${trend15Pct?.toFixed(1) ?? "—"}% efic3=${efficiency3.toFixed(2)}` +
     (fails.length ? ` | FAIL: ${fails.join("; ")}` : " | PADRÃO VENCEDOR ✓");
   const profile = classifyProfile({ amplitudePct, range10Pct, vol10Usd: vol10 });
-  return { profile, pass, strong: pass && score >= cfg.strongScore, score, fails, metrics, detail: detail + ` perfil=${profile}` };
+  // Stop por amplitude só no frenético com 15m a favor (clamp 4–9%);
+  // demais perfis mantêm o stop do perfil (largo sozinho não salvava loss).
+  const stopLossPct =
+    profile === "frenetico" && (trend15Pct ?? 0) > 0
+      ? Math.min(9, Math.max(4, amplitudePct * 0.5))
+      : PROFILE_PARAMS[profile].stopLossPct;
+  return { profile, pass, strong: pass && score >= cfg.strongScore, score, fails, metrics, stopLossPct, detail: detail + ` perfil=${profile} SL=${stopLossPct.toFixed(1)}%` };
 }
 
 export interface OpportunityExitConfig {
