@@ -107,7 +107,6 @@ app.post("/api/scanner/start", (req, res) => {
     [join(root, "node_modules", "tsx", "dist", "cli.mjs"), ...args],
     { cwd: root, env, stdio: "inherit" });
   childMode = mode;
-  if (child.pid) writeFileSync(lockPath, String(child.pid));
   child.on("error", (err) => { console.error("[ui] spawn falhou", err); child = null; childMode = null; });
   child.on("exit", () => { child = null; childMode = null; try { writeFileSync(lockPath, "0"); } catch {} });
   res.json({ ok: true, mode, durationMs, endPolicy });
