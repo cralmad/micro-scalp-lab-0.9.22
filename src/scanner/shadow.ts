@@ -52,6 +52,7 @@ export interface ScannerShadowConfig {
   live?: boolean;
   /** Fim da rodada: vender tudo | hold (não vende) | continuar até saída automática. */
   endPolicy?: "sell-all" | "hold" | "continue";
+  baseLotSol?: number;
   opportunity: OpportunityConfig;
 }
 
@@ -656,7 +657,7 @@ export async function runScannerShadow(
     const risk = assessRisk({
       mintAuthorityActive: auth.mint, freezeAuthorityActive: auth.freeze,
       liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
-      amplitudePct: verdict.metrics.amplitudePct, profile: signalProfile, jupiterSus,
+      amplitudePct: verdict.metrics.amplitudePct, profile: signalProfile, jupiterSus, baseLotSol: cfg.baseLotSol,
     });
     // TP/SL por perfil da oportunidade (Adriano): fluxo paga TP curto
     // repetido; nascimento precisa TP largo p/ movimento grande e SL

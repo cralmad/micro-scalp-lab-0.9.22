@@ -61,6 +61,10 @@ app.post("/api/scanner/start", (req, res) => {
     res.status(400).json({ ok: false, error: "informe o tempo da rodada em minutos (1 a 240)" }); return;
   }
   const durationMs = Math.round(minutes * 60_000);
+  const baseLotSol = Number(req.body?.baseLotSol);
+  if (!Number.isFinite(baseLotSol) || baseLotSol < 0.01 || baseLotSol > 5) {
+    res.status(400).json({ ok: false, error: "informe o lote base em SOL (0,01 a 5)" }); return;
+  }
   const endPolicy = String(req.body?.endPolicy || "");
   if (!["sell-all", "hold", "continue"].includes(endPolicy)) {
     res.status(400).json({ ok: false, error: "escolha o que fazer ao fim do tempo" }); return;
@@ -77,7 +81,7 @@ app.post("/api/scanner/start", (req, res) => {
     }
   }
   const env = { ...process.env };
-  const args = ["src/scanner-shadow.ts", "--duration-ms", String(durationMs), "--watchlist", "12", "--end-policy", endPolicy];
+  const args = ["src/scanner-shadow.ts", "--duration-ms", String(durationMs), "--watchlist", "12", "--end-policy", endPolicy, "--base-lot-sol", String(baseLotSol)];
   if (mode === "paper") args.push("--paper");
   else {
     args.push("--live");

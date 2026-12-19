@@ -14,10 +14,11 @@ if(t){uiToken=t.trim();localStorage.setItem("uiToken",uiToken);tokenPrompted=fal
 r=await fetch(u,{...(opts||{}),headers:authHeaders(opts&&opts.headers)});}}
 return r;}
 async function post(u,b){const r=await apiFetch(u,{method:"POST",headers:{"content-type":"application/json","x-csrf-token":"1"},body:JSON.stringify(b||{})});const j=await r.json();$("ctl").textContent=j.ok?"OK: "+JSON.stringify(j):"Erro: "+j.error;tick();}
-function cfg(){const minutes=Number($("minutes").value),endPolicy=$("endPolicy").value;
+function cfg(){const minutes=Number($("minutes").value),endPolicy=$("endPolicy").value,baseLotSol=Number($("baseLot").value);
+if(!baseLotSol||baseLotSol<0.01||baseLotSol>5){$("ctl").textContent="Erro: informe o lote base em SOL (0,01 a 5).";return null;}
 if(!minutes||minutes<1||minutes>240){$("ctl").textContent="Erro: informe o tempo da rodada em minutos (1 a 240).";return null;}
 if(!endPolicy){$("ctl").textContent="Erro: escolha o que fazer ao fim do tempo.";return null;}
-return{minutes,endPolicy};}
+return{minutes,endPolicy,baseLotSol};}
 const start=m=>{const c=cfg();if(c)post("/api/scanner/start",{mode:m,...c});};
 function stop(){const sell=confirm("Parar a rodada agora.\n\nOK = fechar todas as posições abertas (vender a mercado)\nCancelar = manter em Hold na carteira");post("/api/scanner/stop",{closePositions:sell});}
 function startLive(){const c=cfg();if(!c)return;const x=prompt("LIVE REAL com dinheiro real. Digite LIVE para confirmar:");if(x==="LIVE")post("/api/scanner/start",{mode:"live",confirm:"LIVE",...c});}

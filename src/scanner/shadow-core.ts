@@ -543,6 +543,8 @@ export function assessRisk(input: {
   profile: string;
   /** Jupiter audit.isSus (suplantador/suspeito): regula, não exclui. */
   jupiterSus?: boolean;
+  /** Lote base em SOL (tier médio); demais tiers escalam proporcional. */
+  baseLotSol?: number;
 }): RiskAssessment {
   const factors: string[] = [];
   let score = 0;
@@ -560,11 +562,12 @@ export function assessRisk(input: {
   if (input.profile === "capitulacao") { score += 1; factors.push("capitulacao_faca"); }
   if (input.jupiterSus) { score += 3; factors.push("jupiter_sus_suplantador"); }
   const tier = score <= 1 ? "baixo" : score <= 3 ? "medio" : score <= 5 ? "alto" : "extremo";
+  const base = input.baseLotSol && input.baseLotSol > 0 ? input.baseLotSol : 0.10;
   const table = {
-    baixo:   { lotSol: 0.15, maxExposureMin: 15, slMultiplier: 1,    reentryCooldownMin: 2 },
-    medio:   { lotSol: 0.10, maxExposureMin: 10, slMultiplier: 0.75, reentryCooldownMin: 5 },
-    alto:    { lotSol: 0.05, maxExposureMin: 6,  slMultiplier: 0.5,  reentryCooldownMin: 10 },
-    extremo: { lotSol: 0.03, maxExposureMin: 3,  slMultiplier: 0.35, reentryCooldownMin: 15 },
+    baixo:   { lotSol: base * 1.5, maxExposureMin: 15, slMultiplier: 1,    reentryCooldownMin: 2 },
+    medio:   { lotSol: base,       maxExposureMin: 10, slMultiplier: 0.75, reentryCooldownMin: 5 },
+    alto:    { lotSol: base * 0.5, maxExposureMin: 6,  slMultiplier: 0.5,  reentryCooldownMin: 10 },
+    extremo: { lotSol: base * 0.3, maxExposureMin: 3,  slMultiplier: 0.35, reentryCooldownMin: 15 },
   } as const;
   return { score, tier, factors, ...table[tier] };
 }
