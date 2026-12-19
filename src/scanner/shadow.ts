@@ -207,7 +207,10 @@ export async function runScannerShadow(
       // nunca é take-profit, é armadilha fechando.
       if (pnlPct > 100) reason = "drenagem_preco_artificial";
       else if (forceReason) reason = forceReason;
-      else if (liqDropPct >= 30) reason = `drenagem_liq_drop_${liqDropPct.toFixed(0)}pct`;
+      else if (liqDropPct >= 15) reason = `drenagem_liq_drop_${liqDropPct.toFixed(0)}pct`;
+      // Salto de preço sem TP proporcional = pool drenando: sair já,
+      // antes de virar preço artificial sem rota (GEN 2026-12-19).
+      else if (pnlPct > Math.max(25, slot.tpPct * 4)) reason = "salto_preco_suspeito_drenagem";
       else if (pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
       else if (pnlPct >= slot.tpPct) reason = "take_profit";
       else if (ageMin >= 30) reason = "exposicao_maxima_30min";
