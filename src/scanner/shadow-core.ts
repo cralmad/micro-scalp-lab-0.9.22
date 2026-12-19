@@ -379,7 +379,7 @@ export function shouldReplace(
 
 export interface LastSwapGateInput {
   decisionPriceUsd: number;
-  swap: { tsMs: number; priceUsd: number } | null;
+  swap: { tsMs: number; priceUsd: number; volumeUsd?: number } | null;
   nowMs: number;
   maxDivergencePct?: number;
   maxAgeMs?: number;
@@ -401,6 +401,10 @@ export function lastSwapGate(input: LastSwapGateInput): LastSwapGateResult {
   const ageMs = input.nowMs - input.swap.tsMs;
   const divergencePct =
     Math.abs(input.decisionPriceUsd / input.swap.priceUsd - 1) * 100;
+  if (ageMs < -5_000)
+    return { pass: false, reason: "swap_futuro", divergencePct, ageMs };
+  if ((input.swap.volumeUsd ?? 0) < 50)
+    return { pass: false, reason: `swap_volume_baixo_${Math.round(input.swap.volumeUsd ?? 0)}usd`, divergencePct, ageMs };
   if (ageMs > maxAge)
     return { pass: false, reason: `swap_velho_${Math.round(ageMs / 1000)}s`, divergencePct, ageMs };
   if (divergencePct > maxDiv)

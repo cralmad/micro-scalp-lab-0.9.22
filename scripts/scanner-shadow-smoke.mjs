@@ -97,9 +97,9 @@ assert.equal(
 );
 
 // Gate último swap: ok / divergência / velho / sem swap (fail-closed).
-assert.equal(lastSwapGate({ decisionPriceUsd: 1.01, swap: { tsMs: now - 5_000, priceUsd: 1 }, nowMs: now }).pass, true);
-assert.equal(lastSwapGate({ decisionPriceUsd: 1.08, swap: { tsMs: now - 5_000, priceUsd: 1 }, nowMs: now }).pass, false);
-assert.equal(lastSwapGate({ decisionPriceUsd: 1, swap: { tsMs: now - 90_000, priceUsd: 1 }, nowMs: now }).pass, false);
+assert.equal(lastSwapGate({ decisionPriceUsd: 1.01, swap: { tsMs: now - 5_000, priceUsd: 1, volumeUsd: 500 }, nowMs: now }).pass, true);
+assert.equal(lastSwapGate({ decisionPriceUsd: 1.08, swap: { tsMs: now - 5_000, priceUsd: 1, volumeUsd: 500 }, nowMs: now }).pass, false);
+assert.equal(lastSwapGate({ decisionPriceUsd: 1, swap: { tsMs: now - 90_000, priceUsd: 1, volumeUsd: 500 }, nowMs: now }).pass, false);
 assert.equal(lastSwapGate({ decisionPriceUsd: 1, swap: null, nowMs: now }).pass, false);
 
 // Rate budget: janela deslizante + circuit breaker em 429.

@@ -127,6 +127,7 @@ export async function runScannerShadow(
   const reservoir = new Map<string, Candidate>();
   const watch = new Map<string, WatchToken>();
   const latestPrice = new Map<string, number>();
+  const latestPriceAtMs = new Map<string, number>();
   const rotationStamps: number[] = [];
   /** Cooldown pós-expulsão: sem reentrada imediata (loop visto no shadow). */
   const evictedUntilMs = new Map<string, number>();
@@ -189,7 +190,8 @@ export async function runScannerShadow(
         // Adriano: tempo não é motivo; sair só com lateral-para-baixo
         // fundamentado. Crescendo ou recuperando (TENEO 29min +0,53%,
         // WHOSRIGHT DCA) estende 5min até teto 30min.
-        if ((pnlPct >= -0.5 && trendPnl >= -0.2) || trendPnl >= 0.3) {
+        const priceStale = nowMs - (latestPriceAtMs.get(slot.mint) ?? 0) > 60_000;
+        if (!priceStale && ((pnlPct >= -0.5 && trendPnl >= -0.2) || trendPnl >= 0.3)) {
           slot.extendedMin += 5;
           journal("slot_extended", { symbol: slot.symbol, mint: slot.mint, ageMin: Math.round(ageMin), pnlPct: Math.round(pnlPct*100)/100, trendPnl: Math.round(trendPnl*100)/100, extendedMin: slot.extendedMin });
         } else reason = "exposicao_lateral_baixa";
@@ -372,7 +374,7 @@ export async function runScannerShadow(
     const stagger = Math.floor((60_000 / cfg.watchlistSize) * slot);
     const token = toWatchToken(c, nowMs, nowMs + stagger);
     watch.set(c.mint, token);
-    latestPrice.set(c.mint, c.priceUsd);
+    latestPrice.set(c.mint, c.priceUsd); latestPriceAtMs.set(c.mint, Date.now());
     journal("watch_in", {
       symbol: c.symbol, mint: c.mint, pool: c.pool, reason,
       cheapScore: c.cheapScore, liquidityUsd: Math.round(c.liquidityUsd),
@@ -449,7 +451,7 @@ export async function runScannerShadow(
       const curVol = token.flow.volumeM5Usd ?? 0;
       if (c.source === "gecko" || newVol < curVol) return;
     }
-    latestPrice.set(c.mint, c.priceUsd);
+    latestPrice.set(c.mint, c.priceUsd); latestPriceAtMs.set(c.mint, Date.now());
     if (!token) return;
     if (token.pool !== c.pool) {
       journal("pool_change", {
