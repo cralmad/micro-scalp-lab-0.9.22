@@ -60,7 +60,7 @@ const summary = await runScannerShadow({
   live: process.argv.includes("--live"),
   journalPath:
     arg("--journal") ??
-    process.env.SCAN_JOURNAL ??
+    (process.env.SCAN_JOURNAL || undefined) ??
     `data-scanner-shadow/shadow-${stamp}.jsonl`,
   opportunity: {
     minVol10Usd: num("OPP_MIN_VOL10_USD", 15_000),
