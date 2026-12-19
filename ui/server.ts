@@ -11,6 +11,7 @@ import { config as loadEnv } from "dotenv";
 import express from "express";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import {
   closeDb,
   getAllConfig,
@@ -166,6 +167,18 @@ async function persistKnobsWithPoolGuard(
     poolCheckDetail,
   };
 }
+
+/** Estado ao vivo do scanner multi-token (state.json do journal). */
+app.get("/api/scanner/state", (_req, res) => {
+  const candidates = [
+    join(process.cwd(), "data-scanner-shadow", "state.json"),
+    join(__dirname, "..", "data-scanner-shadow", "state.json"),
+  ];
+  const path = candidates.find((c) => existsSync(c));
+  if (!path) { res.json({ ok: true, state: null }); return; }
+  try { res.json({ ok: true, state: JSON.parse(readFileSync(path, "utf8")) }); }
+  catch { res.json({ ok: true, state: null }); }
+});
 
 app.get("/api/health", (_req, res) => {
   res.json({

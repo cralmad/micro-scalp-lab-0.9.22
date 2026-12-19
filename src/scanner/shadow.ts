@@ -6,8 +6,8 @@
  * entrado (would_enter) e o retorno forward do sinal. Paper multi-token
  * é a etapa seguinte, com portfólio/posições — fora daqui de propósito.
  */
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   evaluateOpportunity,
   type OpportunityConfig,
@@ -235,11 +235,48 @@ export async function runScannerShadow(
   };
 
   mkdirSync(dirname(cfg.journalPath), { recursive: true });
+  const recentEvents: Record<string, unknown>[] = [];
   const journal = (event: string, data: Record<string, unknown> = {}) => {
-    appendFileSync(
-      cfg.journalPath,
-      JSON.stringify({ ts: new Date().toISOString(), event, ...data }) + "\n"
-    );
+    const row = { ts: new Date().toISOString(), event, ...data };
+    appendFileSync(cfg.journalPath, JSON.stringify(row) + "\n");
+    if (event !== "verdict") {
+      recentEvents.push(row);
+      if (recentEvents.length > 300) recentEvents.splice(0, recentEvents.length - 300);
+    }
+  };
+  /** Estado ao vivo p/ UI (data-scanner-shadow/state.json), ~1x/2s. */
+  let lastStateAtMs = 0;
+  const writeState = (running: boolean) => {
+    const nowMs = Date.now();
+    if (running && nowMs - lastStateAtMs < 2_000) return;
+    lastStateAtMs = nowMs;
+    try {
+      writeFileSync(join(dirname(cfg.journalPath), "state.json"), JSON.stringify({
+        updatedAt: new Date(nowMs).toISOString(), running,
+        startedAtMs, deadlineMs, journalPath: cfg.journalPath,
+        mode: cfg.live ? "live" : cfg.paper ? "paper" : "shadow",
+        dryRun: process.env.LIVE_DRY_RUN === "true",
+        liveConfirm: process.env.SCANNER_LIVE_CONFIRM === "1",
+        discoveryPaused: slots.size >= MAX_SLOTS,
+        slots: [...slots.values()].map((slot) => {
+          const price = latestPrice.get(slot.mint) ?? slot.entryPriceUsd;
+          return { ...slot, samples: undefined, priceUsd: price,
+            pnlPct: (price / slot.entryPriceUsd - 1) * 100,
+            ageMin: (nowMs - slot.openedAtMs) / 60_000 };
+        }),
+        watchlist: [...watch.values()].map((t) => ({
+          symbol: t.symbol, mint: t.mint, state: t.state, pool: t.pool,
+          liquidityUsd: t.liquidityUsd, flow: t.flow, cheapScore: t.cheapScore,
+          priceUsd: latestPrice.get(t.mint) ?? t.priceUsd, signals: t.signals,
+          verdict: t.verdict ? { pass: t.verdict.pass, profile: t.verdict.profile,
+            score: t.verdict.score, fails: t.verdict.fails } : null,
+        })),
+        summary: { ...summary, finalWatchlist: undefined,
+          api: { geckoRequests: geckoBudget.total, gecko429: geckoBudget.rateLimited,
+            dexRequests: dexBudget.total, dex429: dexBudget.rateLimited } },
+        events: recentEvents.slice(-200),
+      }));
+    } catch { /* UI é observadora: nunca derruba o scanner */ }
   };
 
   let stopped = false;
@@ -725,6 +762,7 @@ export async function runScannerShadow(
   while (!stopped && Date.now() < deadlineMs) {
     const nowMs = Date.now();
     checkSlots(nowMs);
+    writeState(true);
     if (nowMs >= nextDiscoveryAtMs) {
       if (slots.size >= MAX_SLOTS) {
         if (!discoveryPausedLogged) {
@@ -788,6 +826,7 @@ export async function runScannerShadow(
     symbol: t.symbol, mint: t.mint, state: t.state,
   }));
   journal("summary", { ...summary });
+  writeState(false);
   process.removeListener("SIGINT", onSignal);
   process.removeListener("SIGTERM", onSignal);
   return summary;
