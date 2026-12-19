@@ -707,7 +707,6 @@ export async function runScannerShadow(
       });
       if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return; }
       liveTokensRaw = buy.fill?.tokensRaw;
-      if (buy.fill?.fillUsd && buy.fill.fillUsd > 0) entryPriceUsd = buy.fill.fillUsd;
       buyCostSol = buy.fill?.costSol;
     }
     entriesInFlight--;
