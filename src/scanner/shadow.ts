@@ -28,6 +28,7 @@ import {
   lastSwapFromGecko,
   lastSwapGate,
   shouldReplace,
+  slByAmplitude,
   toWatchToken,
   type Candidate,
   type WatchToken,
@@ -818,6 +819,11 @@ export async function runScannerShadow(
       calmo: { tp: 2, sl: 3 },
     };
     const tpsl = profileTpSl[signalProfile] ?? { tp: verdict.takeProfitPct, sl: verdict.stopLossPct };
+    // SL pela amplitude real, sem aperto de risco (SANTABALLS 2026-12-19:
+    // amplitude 15,5%/candle, SL antigo ~1-2% = stop dentro do ruído).
+    // SL mais largo => lote menor proporcional, perda máxima em SOL igual.
+    const slPct = slByAmplitude(tpsl.sl, verdict.metrics.amplitudePct);
+    if (slPct > tpsl.sl) risk.lotSol *= tpsl.sl / slPct;
     entriesInFlight++;
     let liveTokensRaw: string | undefined;
     let balBeforeRaw: string | undefined;
@@ -927,7 +933,7 @@ export async function runScannerShadow(
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       entryPriceUsd, entryLiquidityUsd: token.liquidityUsd, entryLiquiditySource: token.liquiditySource,
       openedAtMs: Date.now(), tpPct: tpPctNet,
-      slPct: tpsl.sl * risk.slMultiplier, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw, buyCostSol,
+      slPct, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw, buyCostSol,
       balBeforeRaw, liveDryRun,
     });
     summary.slotsOpened++;
@@ -936,7 +942,8 @@ export async function runScannerShadow(
       riskTier: risk.tier, riskScore: risk.score, riskFactors: risk.factors,
       lotSol: risk.lotSol, maxExposureMin: risk.maxExposureMin,
       entryPriceUsd, gatePriceUsd: swap.priceUsd,
-      slPct: tpsl.sl * risk.slMultiplier, tpPct: tpPctNet, tpProfilePct: tpsl.tp, dragPct,
+      slPct, slProfilePct: tpsl.sl, amplitudePct: verdict.metrics.amplitudePct,
+      tpPct: tpPctNet, tpProfilePct: tpsl.tp, dragPct,
       slotsUsed: slots.size,
     });
     journal("would_enter", {

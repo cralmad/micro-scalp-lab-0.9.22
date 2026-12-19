@@ -528,15 +528,17 @@ export interface RiskAssessment {
   /** Lote simulado por slot (SOL): risco regula tamanho, não exclui. */
   lotSol: number;
   maxExposureMin: number;
-  slMultiplier: number;
   reentryCooldownMin: number;
 }
 
 /**
  * Risco anti-drenagem como REGULADOR, não exclusão (Adriano, 2026-12-19):
  * toda boa oportunidade é eventual armadilha; filtro apertado mata
- * oportunidade real. Pontos inseguros apertam SL, lote, exposição e
+ * oportunidade real. Pontos inseguros reduzem lote, exposição e
  * reentrada — a oportunidade continua ocupando slot, monitorada.
+ * SL NÃO aperta por risco: stop dentro da oscilação normal do token
+ * sai por ruído, não por invalidação (SANTABALLS 2026-12-19, amplitude
+ * 15,5%/candle com SL de ~1-2%). SL é calibrado pela amplitude.
  */
 export function assessRisk(input: {
   mintAuthorityActive: boolean | null;
@@ -580,12 +582,24 @@ export function assessRisk(input: {
   const tier = score <= 0 ? "baixo" : score <= 2 ? "medio" : score <= 4 ? "alto" : "extremo";
   const base = input.baseLotSol && input.baseLotSol > 0 ? input.baseLotSol : 0.10;
   const table = {
-    baixo:   { lotSol: base * 1.5, maxExposureMin: 15, slMultiplier: 1,    reentryCooldownMin: 2 },
-    medio:   { lotSol: base,       maxExposureMin: 10, slMultiplier: 0.75, reentryCooldownMin: 5 },
-    alto:    { lotSol: base * 0.5, maxExposureMin: 6,  slMultiplier: 0.5,  reentryCooldownMin: 10 },
-    extremo: { lotSol: base * 0.3, maxExposureMin: 3,  slMultiplier: 0.35, reentryCooldownMin: 15 },
+    baixo:   { lotSol: base * 1.5, maxExposureMin: 15, reentryCooldownMin: 2 },
+    medio:   { lotSol: base,       maxExposureMin: 10, reentryCooldownMin: 5 },
+    alto:    { lotSol: base * 0.5, maxExposureMin: 6,  reentryCooldownMin: 10 },
+    extremo: { lotSol: base * 0.3, maxExposureMin: 3,  reentryCooldownMin: 15 },
   } as const;
   return { score, tier, factors, ...table[tier] };
+}
+
+/**
+ * SL calibrado pela oscilação real (checklist Adriano): 0,35× amplitude
+ * média do candle, piso = SL do perfil, teto 6% (contrafactual v2.4:
+ * SL de 9% não comprou recuperação, só perda maior). Quem chama reduz
+ * o lote proporcional quando o SL alarga, p/ perda máxima em SOL
+ * constante — risco regula tamanho, não aperta stop p/ dentro do ruído.
+ */
+export function slByAmplitude(profileSlPct: number, amplitudePct: number): number {
+  if (!Number.isFinite(amplitudePct) || amplitudePct <= 0) return profileSlPct;
+  return Math.min(6, Math.max(profileSlPct, amplitudePct * 0.35));
 }
 
 /**

@@ -13,6 +13,7 @@ import {
   lastSwapFromGecko,
   lastSwapGate,
   shouldReplace,
+  slByAmplitude,
 } from "../src/scanner/shadow-core.ts";
 
 const now = 1_700_000_000_000;
@@ -211,6 +212,12 @@ assert.ok(folioLike.factors.includes("fluxo_amplitude_baixa_grind"));
 const extreme = assessRisk({ mintAuthorityActive: true, freezeAuthorityActive: true, liquidityUsd: 5_000, vol10Usd: 30_000, amplitudePct: 1.5, profile: "fluxo" });
 assert.equal(extreme.tier, "extremo");
 assert.ok(extreme.lotSol < safe.lotSol && extreme.maxExposureMin < safe.maxExposureMin);
+
+// SL por amplitude, sem aperto de risco: piso do perfil, teto 6%.
+assert.ok(Math.abs(slByAmplitude(3, 15.5) - 5.425) < 1e-9); // SANTABALLS
+assert.equal(slByAmplitude(4, 30), 6);
+assert.equal(slByAmplitude(3, 4), 3);
+assert.equal(slByAmplitude(3, 0), 3);
 
 assert.ok(nascimentoProfile({ volumeM5Usd: 52_000, buysM5: 1083, sellsM5: 742, priceChangeM5Pct: -19 }, 16_600));
 assert.ok(!nascimentoProfile({ volumeM5Usd: 2_000, buysM5: 20, sellsM5: 10, priceChangeM5Pct: 5 }, 16_600));
