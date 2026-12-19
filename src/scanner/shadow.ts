@@ -275,6 +275,16 @@ export async function runScannerShadow(
       if (cfg.live) {
         const solPx = solPriceUsd();
         sellingMints.add(slot.mint);
+        // Venda abandonada = posição presa presumida sem valor: PnL/meta
+        // contam −custo real da compra, não a estimativa de decisão
+        // (rodada 2026-12-19 20:43: journal −0,0062 vs perda −0,1086).
+        const countAbandonedLoss = () => {
+          if (slot.liveDryRun) return;
+          const lossSol = -(slot.buyCostSol ?? slot.risk.lotSol);
+          summary.slotPnlSimSol += lossSol - pnlSol;
+          summary.slotPnlMetaSol += lossSol;
+          journal("live_sell_abandonada_pnl", { symbol: slot.symbol, mint: slot.mint, lossSol });
+        };
         const sellPromise = (async () => {
           // Fill sem tokensRaw válido não pode fechar o slot em silêncio:
           // resolve pelo delta on-chain ou alarma como venda abandonada.
@@ -288,6 +298,7 @@ export async function runScannerShadow(
             if (!slot.liveDryRun) {
               sellAbandoned = true;
               quarantinedMints.add(slot.mint);
+              countAbandonedLoss();
         journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, motivo: "tokens_raw_irresolvivel" });
               console.error(`[shadow] ALARME ${slot.symbol} ${slot.mint} sem tokensRaw resolvível — vender manualmente`);
             }
@@ -324,6 +335,7 @@ export async function runScannerShadow(
           }
           sellAbandoned = true;
           quarantinedMints.add(slot.mint);
+          countAbandonedLoss();
         journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, tokensRaw: slot.tokensRaw });
           console.error(`[shadow] ALARME venda falhou 5x ${slot.symbol} ${slot.mint} — vender manualmente`);
         })().finally(() => sellingMints.delete(slot.mint));
@@ -498,8 +510,11 @@ export async function runScannerShadow(
 
   function fillSlots(nowMs: number, reason: string): void {
     if (watch.size >= cfg.watchlistSize) return;
+    // Reservatório pode ter candidato drenado atualizado pelo dexPoll
+    // (liquidez 0): nunca repor token morto na watchlist (MEMEPLOYED
+    // reposto com liq 0/cheapScore 0 em 2026-12-19).
     const challengers = [...reservoir.values()]
-      .filter((c) => !watch.has(c.mint) && nowMs >= (evictedUntilMs.get(c.mint) ?? 0))
+      .filter((c) => !watch.has(c.mint) && c.liquidityUsd >= cfg.minLiquidityUsd && nowMs >= (evictedUntilMs.get(c.mint) ?? 0))
       .sort((a, b) => b.cheapScore - a.cheapScore);
     for (const c of challengers) {
       if (watch.size >= cfg.watchlistSize) break;
@@ -511,7 +526,7 @@ export async function runScannerShadow(
   function rotateByMerit(nowMs: number): void {
     if (watch.size < cfg.watchlistSize) return;
     const challengers = [...reservoir.values()]
-      .filter((c) => !watch.has(c.mint) && nowMs >= (evictedUntilMs.get(c.mint) ?? 0))
+      .filter((c) => !watch.has(c.mint) && c.liquidityUsd >= cfg.minLiquidityUsd && nowMs >= (evictedUntilMs.get(c.mint) ?? 0))
       .sort((a, b) => b.cheapScore - a.cheapScore);
     for (const challenger of challengers) {
       if (rotationsInLastMin(nowMs) >= MAX_ROTATIONS_PER_MIN) return;
@@ -898,6 +913,10 @@ export async function runScannerShadow(
             if (!liveDryRun) {
               sellAbandoned = true;
               quarantinedMints.add(token.mint);
+              const lossSol = -(buyCostSol ?? risk.lotSol);
+              summary.slotPnlSimSol += lossSol;
+              summary.slotPnlMetaSol += lossSol;
+              journal("live_sell_abandonada_pnl", { symbol: token.symbol, mint: token.mint, lossSol });
         journal("live_sell_abandonada_ALARME", { symbol: token.symbol, mint: token.mint, motivo: "tokens_raw_irresolvivel_entrada_descartada" });
               console.error(`[shadow] ALARME ${token.symbol} ${token.mint} sem tokensRaw resolvível — vender manualmente`);
             }
@@ -913,7 +932,13 @@ export async function runScannerShadow(
           }
           journal(sell.ok ? "live_sell" : "live_sell_failed",
             { symbol: token.symbol, mint: token.mint, reason: "entrada_descartada", dryRun: sell.dryRun, error: sell.error, pnlRealSol });
-          if (!sell.ok && !sell.dryRun) sellAbandoned = true;
+          if (!sell.ok && !sell.dryRun) {
+            sellAbandoned = true;
+            const lossSol = -(buyCostSol ?? risk.lotSol);
+            summary.slotPnlSimSol += lossSol;
+            summary.slotPnlMetaSol += lossSol;
+            journal("live_sell_abandonada_pnl", { symbol: token.symbol, mint: token.mint, lossSol });
+          }
         })()
           .catch((err) => journal("live_sell_failed", { symbol: token.symbol, mint: token.mint, error: String(err) }))
           .finally(() => sellingMints.delete(token.mint));

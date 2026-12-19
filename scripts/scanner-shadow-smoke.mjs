@@ -219,5 +219,12 @@ assert.equal(slByAmplitude(4, 30), 6);
 assert.equal(slByAmplitude(3, 4), 3);
 assert.equal(slByAmplitude(3, 0), 3);
 
+// Organic zero + volume wash = extremo direto (rodada 2026-12-19 20:43).
+const washTrap = assessRisk({ mintAuthorityActive: false, freezeAuthorityActive: false, liquidityUsd: 84_876, vol10Usd: 500_000, amplitudePct: 1.7, profile: "fluxo", organicScore: 0 });
+assert.equal(washTrap.tier, "extremo");
+assert.ok(washTrap.factors.includes("organic_zero_mais_wash_extremo"));
+const organicZeroSemWash = assessRisk({ mintAuthorityActive: false, freezeAuthorityActive: false, liquidityUsd: 80_000, vol10Usd: 40_000, amplitudePct: 6, profile: "oscilante", organicScore: 0 });
+assert.notEqual(organicZeroSemWash.tier, "extremo");
+
 assert.ok(nascimentoProfile({ volumeM5Usd: 52_000, buysM5: 1083, sellsM5: 742, priceChangeM5Pct: -19 }, 16_600));
 assert.ok(!nascimentoProfile({ volumeM5Usd: 2_000, buysM5: 20, sellsM5: 10, priceChangeM5Pct: 5 }, 16_600));

@@ -563,7 +563,8 @@ export function assessRisk(input: {
   if (input.mintAuthorityActive === null) { score += 1; factors.push("autoridades_desconhecidas"); }
   if (input.liquidityUsd < 10_000) { score += 2; factors.push("liquidez_baixa"); }
   else if (input.liquidityUsd < 25_000) { score += 1; factors.push("liquidez_media"); }
-  if (input.liquidityUsd > 0 && input.vol10Usd / input.liquidityUsd > 2) {
+  const washLike = input.liquidityUsd > 0 && input.vol10Usd / input.liquidityUsd > 2;
+  if (washLike) {
     score += 1; factors.push("volume_desproporcional_liquidez_wash_like");
   }
   if (input.profile === "fluxo" && input.amplitudePct < 2) {
@@ -579,6 +580,14 @@ export function assessRisk(input: {
   else if (input.devBalancePct != null && input.devBalancePct > 5) { score += 1; factors.push(`dev_${Math.round(input.devBalancePct)}pct`); }
   if (input.organicScore != null && input.organicScore < 10) { score += 2; factors.push("organic_zero_wash"); }
   else if (input.organicScore != null && input.organicScore < 30) { score += 1; factors.push("organic_baixo"); }
+  // Organic zero + volume wash = padrão das 4 entradas da rodada
+  // 2026-12-19 20:43 BRT (2 drenagens, −0,1086 SOL): volume falso que
+  // atrai fluxo/nascimento é a armadilha, não a oportunidade. Extremo
+  // direto (lote mínimo, exposição curta), sem excluir.
+  if (washLike && input.organicScore != null && input.organicScore < 10) {
+    score = Math.max(score, 5);
+    factors.push("organic_zero_mais_wash_extremo");
+  }
   const tier = score <= 0 ? "baixo" : score <= 2 ? "medio" : score <= 4 ? "alto" : "extremo";
   const base = input.baseLotSol && input.baseLotSol > 0 ? input.baseLotSol : 0.10;
   const table = {
