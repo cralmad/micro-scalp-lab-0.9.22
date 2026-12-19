@@ -91,6 +91,9 @@ export interface ScannerShadowSummary {
   slotsOpened: number;
   slotsClosed: number;
   slotPnlSimSol: number;
+  /** PnL que conta p/ meta: paper/shadow = estimativa realizada;
+   *  live real = só PnL real confirmado da venda (pnlRealSol). */
+  slotPnlMetaSol: number;
   finalWatchlist: { symbol: string; mint: string; state: string }[];
   journalPath: string;
 }
@@ -101,6 +104,13 @@ const SIGNAL_COOLDOWN_MS = 90_000;
 const GATE_MIN_INTERVAL_MS = 60_000;
 const MAX_ROTATIONS_PER_MIN = 3;
 const FORWARD_HORIZONS_SEC = [60, 120, 300];
+
+/** SOL_PRICE_USD inválido/NaN/<=0 => 150 (mesmo fallback do executor):
+ *  NaN aqui quebrava TP/lote em silêncio (comparações sempre false). */
+function solPriceUsd(): number {
+  const n = Number(process.env.SOL_PRICE_USD ?? 150);
+  return Number.isFinite(n) && n > 0 ? n : 150;
+}
 
 interface PendingForward {
   symbol: string;
@@ -147,24 +157,35 @@ export async function runScannerShadow(
   const pendingLiveSells = new Set<Promise<void>>();
   const sellingMints = new Set<string>();
   const quarantinedMints = new Set<string>();
-  const mintAuthCache = new Map<string, { mint: boolean | null; freeze: boolean | null }>();
+  const mintAuthCache = new Map<string, { mint: boolean | null; freeze: boolean | null; decimals: number | null }>();
   let discoveryPausedLogged = false;
 
+  /** Authorities + decimals reais do mint (RPC, cache por mint).
+   *  Falha de RPC não cacheia: próxima tentativa relê (decimals null =
+   *  desconhecido; quem precisa de preço exato fica fail-closed). */
   async function mintAuthorities(mint: string) {
     const cached = mintAuthCache.get(mint);
     if (cached) return cached;
-    let out: { mint: boolean | null; freeze: boolean | null } = { mint: null, freeze: null };
+    let out: { mint: boolean | null; freeze: boolean | null; decimals: number | null } =
+      { mint: null, freeze: null, decimals: null };
     try {
-      const r = await fetch(process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com", { signal: AbortSignal.timeout(4_000),
+      const helius = process.env.HELIUS_RPC_URL;
+      const rpcUrl = process.env.SOLANA_RPC_URL
+        ?? (helius && !helius.includes("COLE_SUA_KEY") ? helius : "https://api.mainnet-beta.solana.com");
+      const r = await fetch(rpcUrl, { signal: AbortSignal.timeout(4_000),
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getAccountInfo",
           params: [mint, { encoding: "jsonParsed" }] }),
       });
       const j: any = await r.json();
       const info = j?.result?.value?.data?.parsed?.info;
-      if (info) out = { mint: info.mintAuthority != null, freeze: info.freezeAuthority != null };
+      if (info) {
+        const dec = Number(info.decimals);
+        out = { mint: info.mintAuthority != null, freeze: info.freezeAuthority != null,
+          decimals: Number.isInteger(dec) && dec >= 0 && dec <= 18 ? dec : null };
+        mintAuthCache.set(mint, out);
+      }
     } catch { /* desconhecido = fator de risco, não exclusão */ }
-    mintAuthCache.set(mint, out);
     return out;
   }
 
@@ -238,6 +259,7 @@ export async function runScannerShadow(
       const grossSol = reason === "drenagem_preco_artificial" ? -slot.risk.lotSol : slot.risk.lotSol * pnlPct / 100;
       const pnlSol = cfg.paper ? grossSol - 0.0016 - slot.risk.lotSol * 0.003 : grossSol;
       summary.slotPnlSimSol += pnlSol;
+      if (!cfg.live) summary.slotPnlMetaSol += pnlSol; // live: meta só após venda confirmada
       if (token) token.cooldownUntilMs = nowMs + (reason === "take_profit" ? 60_000 : slot.risk.reentryCooldownMin * 60_000); // TP: reentrar rápido, padrão repetição
       journal("slot_released", {
         symbol: slot.symbol, mint: slot.mint, pool: slot.pool, profile: slot.profile,
@@ -247,7 +269,7 @@ export async function runScannerShadow(
       });
       console.log(`[shadow] SLOT_LIBERADO ${slot.symbol} motivo=${reason} pnl=${pnlPct.toFixed(2)}%`);
       if (cfg.live) {
-        const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
+        const solPx = solPriceUsd();
         sellingMints.add(slot.mint);
         const sellPromise = (async () => {
           // Fill sem tokensRaw válido não pode fechar o slot em silêncio:
@@ -278,6 +300,12 @@ export async function runScannerShadow(
                 ? sell.fill.costSol - slot.buyCostSol : null;
               if (pnlRealSol != null && !sell.dryRun) {
                 summary.slotPnlSimSol += pnlRealSol - pnlSol; // estimativa -> real on-chain
+              }
+              if (sell.ok) {
+                // Meta em live real só com PnL confirmado; dry-run conta a
+                // estimativa (como paper) p/ meta seguir testável sem enviar.
+                if (!sell.dryRun && pnlRealSol != null) summary.slotPnlMetaSol += pnlRealSol;
+                else if (sell.dryRun) summary.slotPnlMetaSol += pnlSol;
               }
               journal(sell.ok ? "live_sell" : "live_sell_failed", {
                 symbol: slot.symbol, mint: slot.mint, reason, attempt,
@@ -319,6 +347,7 @@ export async function runScannerShadow(
     slotsOpened: 0,
     slotsClosed: 0,
     slotPnlSimSol: 0,
+    slotPnlMetaSol: 0,
     api: { geckoRequests: 0, gecko429: 0, dexRequests: 0, dex429: 0 },
     finalWatchlist: [],
     journalPath: cfg.journalPath,
@@ -700,14 +729,18 @@ export async function runScannerShadow(
         const q: any = await qr.json();
         const out = Number(q?.outAmount);
         if (out > 0 && token.priceUsd > 0) {
-          const solUsd = Number(process.env.SOL_PRICE_USD ?? 150);
           // preço implícito: 0,01 SOL compra `out` raw; usa ratio vs feed
           // via valor USD da quote quando disponível.
           const usdValue = Number(q?.swapUsdValue ?? q?.inUsdValue ?? 0);
-          if (usdValue > 0) {
-            const decimals = 6; // pump.fun padrão; outro decimal => divergência barra
-            const priceUsd = usdValue / (out / 10 ** decimals);
-            swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: Math.max(usdValue * 10, token.liquidityUsd), kind: "buy" } as any;
+          if (usdValue > 0 && Number.isFinite(usdValue) && Number.isFinite(out)) {
+            // Decimals reais do mint: fixo 6 precificava errado token
+            // não-pump. Sem decimals do RPC, sem fallback (fail-closed).
+            const { decimals } = await mintAuthorities(token.mint);
+            if (decimals != null) {
+              const priceUsd = usdValue / (out / 10 ** decimals);
+              if (Number.isFinite(priceUsd) && priceUsd > 0)
+                swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: Math.max(usdValue * 10, token.liquidityUsd), kind: "buy" } as any;
+            }
           }
         }
       } catch { /* sem fallback, gate fail-closed como antes */ }
@@ -791,7 +824,7 @@ export async function runScannerShadow(
         journal("live_blocked", { symbol: token.symbol, mint: token.mint, reason: "SCANNER_LIVE_CONFIRM!=1" });
         entriesInFlight--; return;
       }
-      const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
+      const solPx = solPriceUsd();
       let buy;
       try {
         buy = await executeLiveSwap({
@@ -820,12 +853,33 @@ export async function runScannerShadow(
       });
       if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return; }
       buyCostSol = buy.fill?.costSol;
+      // Preço de entrada = fill real, não o preço do gate: lote SOL
+      // (sem overhead/rent, que já entra no drag do TP — sem dupla
+      // contagem) / tokens recebidos com decimals reais do mint.
+      // Sem tokensRaw/decimals ou razão absurda vs gate (>5x, erro de
+      // decimals/dado), mantém o preço do gate.
+      if (liveTokensRaw) {
+        const { decimals } = await mintAuthorities(token.mint);
+        if (decimals != null) {
+          const tokens = Number(BigInt(liveTokensRaw)) / 10 ** decimals;
+          const fillPriceUsd = tokens > 0 ? (risk.lotSol * solPx) / tokens : NaN;
+          const ratio = fillPriceUsd / swap.priceUsd;
+          if (Number.isFinite(fillPriceUsd) && fillPriceUsd > 0 && ratio >= 0.2 && ratio <= 5) {
+            entryPriceUsd = fillPriceUsd;
+          } else {
+            journal("entry_price_fill_descartado", {
+              symbol: token.symbol, mint: token.mint, fillPriceUsd,
+              gatePriceUsd: swap.priceUsd, decimals, tokensRaw: liveTokensRaw,
+            });
+          }
+        }
+      }
     }
     entriesInFlight--;
     if (targetReached || pastDeadline || stopped) {
       journal("entrada_descartada_encerrando", { symbol: token.symbol, mint: token.mint });
       if (cfg.live) {
-        const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
+        const solPx = solPriceUsd();
         sellingMints.add(token.mint);
         const sp = (async () => {
           const raw = liveTokensRaw ?? await resolveTokensRaw(token.mint, balBeforeRaw);
@@ -840,8 +894,14 @@ export async function runScannerShadow(
           }
           const sell = await executeLiveSwap({ mint: token.mint, side: "sell", midUsd: entryPriceUsd,
             notionalUsd: risk.lotSol * solPx, tokensRaw: raw, reason: "scanner_entrada_descartada" });
+          const pnlRealSol = sell.ok && !sell.dryRun && buyCostSol != null && sell.fill?.costSol != null
+            ? sell.fill.costSol - buyCostSol : null;
+          if (pnlRealSol != null) {
+            summary.slotPnlSimSol += pnlRealSol;
+            summary.slotPnlMetaSol += pnlRealSol;
+          }
           journal(sell.ok ? "live_sell" : "live_sell_failed",
-            { symbol: token.symbol, mint: token.mint, reason: "entrada_descartada", dryRun: sell.dryRun, error: sell.error });
+            { symbol: token.symbol, mint: token.mint, reason: "entrada_descartada", dryRun: sell.dryRun, error: sell.error, pnlRealSol });
           if (!sell.ok && !sell.dryRun) sellAbandoned = true;
         })()
           .catch((err) => journal("live_sell_failed", { symbol: token.symbol, mint: token.mint, error: String(err) }))
@@ -854,7 +914,7 @@ export async function runScannerShadow(
     // overhead real da compra (rent ATA/taxas) + custo estimado da venda,
     // senão TP vira prejuízo (GEN 2026-12-19: +2,22% preço = -0,000254 SOL).
     const buyOverheadSol = buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : risk.lotSol * 0.016;
-    const sellCostPct = 0.8 + Math.min(3, (risk.lotSol * Number(process.env.SOL_PRICE_USD ?? 150) / Math.max(1, token.liquidityUsd)) * 100);
+    const sellCostPct = 0.8 + Math.min(3, (risk.lotSol * solPriceUsd() / Math.max(1, token.liquidityUsd)) * 100);
     const dragPct = (buyOverheadSol / risk.lotSol) * 100 + sellCostPct;
     const tpPctNet = tpsl.tp + dragPct;
     slots.set(token.mint, {
@@ -869,6 +929,7 @@ export async function runScannerShadow(
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       riskTier: risk.tier, riskScore: risk.score, riskFactors: risk.factors,
       lotSol: risk.lotSol, maxExposureMin: risk.maxExposureMin,
+      entryPriceUsd, gatePriceUsd: swap.priceUsd,
       slPct: tpsl.sl * risk.slMultiplier, tpPct: tpPctNet, tpProfilePct: tpsl.tp, dragPct,
       slotsUsed: slots.size,
     });
@@ -944,17 +1005,17 @@ export async function runScannerShadow(
   const slotTimer = setInterval(() => { try {
       checkSlots(Date.now());
       const target = cfg.profitTargetSol ?? 0;
-      if (target > 0 && !targetReached && summary.slotPnlSimSol >= target) {
+      if (target > 0 && !targetReached && summary.slotPnlMetaSol >= target) {
         targetReached = true;
-        journal("meta_lucro_atingida", { targetSol: target, pnlSol: summary.slotPnlSimSol, slotsOpen: slots.size });
+        journal("meta_lucro_atingida", { targetSol: target, pnlSol: summary.slotPnlMetaSol, pnlSimSol: summary.slotPnlSimSol, slotsOpen: slots.size });
       }
       if (targetReached && slots.size === 0 && sellingMints.size === 0 && entriesInFlight === 0 && !sellAbandoned) {
-        if (summary.slotPnlSimSol >= target) {
-          journal("meta_lucro_confirmada_encerrando", { targetSol: target, pnlSol: summary.slotPnlSimSol });
+        if (summary.slotPnlMetaSol >= target) {
+          journal("meta_lucro_confirmada_encerrando", { targetSol: target, pnlSol: summary.slotPnlMetaSol, pnlSimSol: summary.slotPnlSimSol });
           roundDone = true;
         } else {
           targetReached = false;
-          journal("meta_lucro_perdida_retomando", { targetSol: target, pnlSol: summary.slotPnlSimSol });
+          journal("meta_lucro_perdida_retomando", { targetSol: target, pnlSol: summary.slotPnlMetaSol, pnlSimSol: summary.slotPnlSimSol });
         }
       }
       writeState(true);

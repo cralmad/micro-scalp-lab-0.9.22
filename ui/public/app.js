@@ -34,16 +34,16 @@ async function tick(){
     $("badges").innerHTML=ended
       ? `<span class="badge2 off">○ PARADO</span><span class="badge2">Última rodada: ${esc(s.mode)}${s.dryRun?" dry-run":""}</span>`
       : `<span class="badge2 paper">● RODANDO</span>`+
-      `<span class="badge2 ${s.mode==="live"?"live":"paper"}">${s.mode.toUpperCase()}</span>`+
+      `<span class="badge2 ${s.mode==="live"?"live":"paper"}">${esc(String(s.mode).toUpperCase())}</span>`+
       (s.mode==="live"?`<span class="badge2 ${s.dryRun?"dry":"live"}">${s.dryRun?"DRY-RUN (não envia)":"LIVE REAL"}</span>`:"")+
       `<span class="badge2">Discovery ${s.discoveryPaused?"PAUSADO (slots cheios)":"buscando"}</span>`+
       `<span class="badge2">Slots ${s.slots.length}/3</span>`+
-      (s.profitTargetSol>0?`<span class="badge2 ${s.targetReached?"dry":""}">Meta ${fmt(s.summary?.slotPnlSimSol,4)} / ${fmt(s.profitTargetSol,4)} SOL${s.targetReached?" — atingida, aguardando slots":""}</span>`:"");
+      (s.profitTargetSol>0?`<span class="badge2 ${s.targetReached?"dry":""}">Meta ${fmt(s.summary?.slotPnlMetaSol??s.summary?.slotPnlSimSol,4)} / ${fmt(s.profitTargetSol,4)} SOL${s.targetReached?" — atingida, aguardando slots":""}</span>`:"");
     const rest=Math.max(0,Math.round((s.deadlineMs-Date.now())/1000));
     $("meta").textContent=(ended?"Rodada anterior encerrada · ":"")+`Atualizado ${new Date(s.updatedAt).toLocaleTimeString("pt-BR")} · restam ${Math.floor(rest/60)}min${rest%60}s · journal ${s.journalPath}`;
     $("slots").innerHTML=ended?"<p>Sem rodada em execução. Os dados abaixo são da última rodada encerrada.</p>":s.slots.length?s.slots.map(x=>`<div class="card">
-      <strong>${esc(x.symbol)}</strong> · ${esc(x.profile)} · risco ${x.risk?.tier??"—"}<br>
-      PnL <strong class="${cls(x.pnlPct)}">${fmt(x.pnlPct)}%</strong> · idade ${fmt(x.ageMin,1)}min${x.extendedMin?` (+${x.extendedMin}min estendido)`:""}<br>
+      <strong>${esc(x.symbol)}</strong> · ${esc(x.profile)} · risco ${esc(x.risk?.tier??"—")}<br>
+      PnL <strong class="${cls(x.pnlPct)}">${fmt(x.pnlPct)}%</strong> · idade ${fmt(x.ageMin,1)}min${x.extendedMin?` (+${esc(x.extendedMin)}min estendido)`:""}<br>
       Lote ${fmt(x.risk?.lotSol,3)} SOL · TP +${fmt(x.tpPct)}% · SL ${fmt(x.slPct)}%<br>
       Entrada $${fmt(x.entryPriceUsd,8)} → $${fmt(x.priceUsd,8)}<br>
       <span class="mono">${esc(x.mint)}</span></div>`).join("")
@@ -55,11 +55,11 @@ async function tick(){
       Gecko ${m.api?.geckoRequests??0} req (${m.api?.gecko429??0}×429) · Dex ${m.api?.dexRequests??0} req (${m.api?.dex429??0}×429)`;
     $("watch").innerHTML=(s.watchlist||[]).map(t=>`<tr><td><strong>${esc(t.symbol)}</strong></td><td>${esc(t.state)}</td>
       <td>$${fmt(t.liquidityUsd,0)}</td><td>$${fmt(t.flow?.volumeM5Usd,0)}</td><td>${fmt(t.cheapScore,0)}</td>
-      <td>${t.verdict?(t.verdict.pass?"PASS "+(t.verdict.profile||""):"— "+(t.verdict.fails||[]).slice(0,2).join(", ")):"sem candle"}</td>
+      <td>${t.verdict?(t.verdict.pass?"PASS "+esc(t.verdict.profile||""):"— "+esc((t.verdict.fails||[]).slice(0,2).join(", "))):"sem candle"}</td>
       <td class="mono">${esc(t.mint)}</td></tr>`).join("");
     $("events").innerHTML=(s.events||[]).slice().reverse().map(e=>`<tr>
       <td>${new Date(e.ts).toLocaleTimeString("pt-BR")}</td><td><strong>${esc(e.event)}</strong></td>
-      <td>${esc(e.symbol||"")}</td><td class="mono">${[e.profile,e.reason,e.pnlPct!=null?fmt(e.pnlPct)+"%":"",e.pnlSimSol!=null?fmt(e.pnlSimSol,6)+" SOL":"",e.signature||"",e.mint||""].filter(Boolean).join(" · ")}</td></tr>`).join("");
+      <td>${esc(e.symbol||"")}</td><td class="mono">${esc([e.profile,e.reason,e.pnlPct!=null?fmt(e.pnlPct)+"%":"",e.pnlSimSol!=null?fmt(e.pnlSimSol,6)+" SOL":"",e.signature||"",e.mint||""].filter(Boolean).join(" · "))}</td></tr>`).join("");
   }catch(err){$("meta").textContent="Erro ao ler estado: "+err;}
 }
 tick(); setInterval(tick,2000);

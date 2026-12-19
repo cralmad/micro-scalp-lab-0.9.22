@@ -614,7 +614,10 @@ export const appConfig = {
   sellFeeBufferSol: Math.max(0, num("SELL_FEE_BUFFER_SOL", 0.0001)),
   /** SOL em USD p/ converter notional ↔ lamports / breakeven paper. */
   solPriceUsd: (() => {
-    const n = num("SOL_PRICE_USD", 150);
+    // Inválido/NaN/<=0 => 150, mesmo fallback do executor/scanner.
+    // (num() lançaria no boot antes do fallback valer.)
+    const v = raw("SOL_PRICE_USD");
+    const n = v === undefined ? 150 : Number(v);
     return Number.isFinite(n) && n > 0 ? n : 150;
   })(),
   jupiterQuoteUrl: str(
