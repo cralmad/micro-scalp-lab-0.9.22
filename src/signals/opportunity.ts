@@ -82,6 +82,10 @@ export interface OpportunityVerdict {
   };
   /** Stop calibrado p/ este episódio (amplitude no frenético c/ 15m a favor). */
   stopLossPct: number;
+  /** ts (s) do último candle — bloquear reentrada no mesmo candle/cache. */
+  candleTs: number;
+  /** TP balanceado c/ SL/amplitude (nunca SL largo c/ TP curto). */
+  takeProfitPct: number;
   detail: string;
 }
 
@@ -114,6 +118,8 @@ export function evaluateOpportunity(
         trend1Pct: 0, trend5Pct: 0, trend15Pct: null, efficiency3: 0,
       },
       stopLossPct: 4,
+      candleTs: 0,
+      takeProfitPct: 3,
       detail: "sem histórico 1m suficiente p/ padrão vencedor",
     };
   }
@@ -213,10 +219,12 @@ export function evaluateOpportunity(
       );
     if (trend10Pct <= -12)
       fails.push(`tendência10m ${trend10Pct.toFixed(1)}% ≤ -12% (faca)`);
+    if (trend5Pct <= -15)
+      fails.push(`tendência5m ${trend5Pct.toFixed(1)}% ≤ -15% (colapso curto, aguardar estabilizar)`);
     if (trend15Pct != null && trend15Pct <= -15)
       fails.push(`tendência15m ${trend15Pct.toFixed(1)}% ≤ -15% (repique em queda maior)`);
-    const freneticoAlta = profNow === "frenetico" && (trend15Pct ?? 0) > 20;
-    if (efficiency3 < 0.2 && !freneticoAlta)
+    // v2.6: excecao lateral frenetico+t15 perdeu; lateral bloqueia sempre.
+    if (efficiency3 < 0.2)
       fails.push(`lateral 1m eficiência3=${efficiency3.toFixed(2)} < 0,20 (aguardar direção)`);
   } else {
     // Hard gates v1 (legado).
@@ -315,11 +323,16 @@ export function evaluateOpportunity(
   const profile = classifyProfile({ amplitudePct, range10Pct, vol10Usd: vol10 });
   // Stop por amplitude só no frenético com 15m a favor (clamp 4–9%);
   // demais perfis mantêm o stop do perfil (largo sozinho não salvava loss).
+  // Balanceamento revisado (contrafactual ticks v2.4): TP por amplitude
+  // piorou (win bate +3-4% e colapsa esperando alvo largo); SL de 9% nao
+  // comprou recuperacao, so perda maior. Balanco certo: TP curto do
+  // perfil + teto de SL 4% mesmo no frenetico (amplitude so modula 3-4%).
   const stopLossPct =
-    profile === "frenetico" && (trend15Pct ?? 0) > 0
-      ? Math.min(9, Math.max(4, amplitudePct * 0.5))
+    profile === "frenetico"
+      ? Math.min(4, Math.max(3, amplitudePct * 0.25))
       : PROFILE_PARAMS[profile].stopLossPct;
-  return { profile, pass, strong: pass && score >= cfg.strongScore, score, fails, metrics, stopLossPct, detail: detail + ` perfil=${profile} SL=${stopLossPct.toFixed(1)}%` };
+  const takeProfitPct = PROFILE_PARAMS[profile].takeProfitPct;
+  return { profile, pass, strong: pass && score >= cfg.strongScore, score, fails, metrics, stopLossPct, candleTs: last.ts, takeProfitPct, detail: detail + ` perfil=${profile} SL=${stopLossPct.toFixed(1)}% TP=${takeProfitPct.toFixed(1)}%` };
 }
 
 export interface OpportunityExitConfig {

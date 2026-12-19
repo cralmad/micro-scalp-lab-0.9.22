@@ -459,7 +459,7 @@ export const appConfig = {
    */
   sellRiseByLevel,
   /** Liquidez mínima USD — abaixo disso: kill-switch. */
-  minLiqUsd: num("MIN_LIQ_USD", oppDefault("MIN_LIQ_USD", 8_000, 3_000)),
+  minLiqUsd: num("MIN_LIQ_USD", oppDefault("MIN_LIQ_USD", 8_000, 1_500)),
   /**
    * Reserva SOL (quote) mínima do pool — kill `min_quote_sol`.
    * UI/env: `KILL_MIN_QUOTE_SOL` (alias legado `MIN_QUOTE_SOL`). Default 30.
@@ -482,7 +482,7 @@ export const appConfig = {
   liqDropPct: num("LIQ_DROP_PCT", 25),
   liqDropWindowMs: num("LIQ_DROP_WINDOW_MS", 30_000),
   maxDrawdownUsd,
-  maxLossesStreak: num("MAX_LOSSES_STREAK", 3),
+  maxLossesStreak: num("MAX_LOSSES_STREAK", oppDefault("MAX_LOSSES_STREAK", 3, 6)),
   maxImpactPct: num("MAX_IMPACT_PCT", oppDefault("MAX_IMPACT_PCT", 1.0, 3.0)),
   maxSlippageBps: num("MAX_SLIPPAGE_BPS", oppDefault("MAX_SLIPPAGE_BPS", 100, 300)),
   /** Deadline de fetch externo (ms). */

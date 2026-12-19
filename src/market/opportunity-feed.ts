@@ -16,7 +16,7 @@ export async function fetchCandles1m(pool: string): Promise<Candle1m[]> {
   const key = pool.trim();
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.candles;
-  const url = `${GT}/networks/solana/pools/${key}/ohlcv/minute?aggregate=1&limit=15&currency=usd`;
+  const url = `${GT}/networks/solana/pools/${key}/ohlcv/minute?aggregate=1&limit=30&currency=usd`;
   const res = await fetchWithTimeout(url, {
     headers: { accept: "application/json;version=20230302" },
   });

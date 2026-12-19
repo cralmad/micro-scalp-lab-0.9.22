@@ -237,6 +237,8 @@ let oppLastTpAtMs = 0;
 /** Perfil da oportunidade do episódio atual (saídas/recompra por perfil). */
 let oppProfile: OpportunityProfile = "oscilante";
 let oppStopLossPct = 4;
+let oppTakeProfitPct = 3;
+let oppLastEntryCandleTs = 0;
 /** Wins seguidos na sessão (escala lote no perfil frenético). */
 let oppWinStreak = 0;
 let oppSolPriceRefreshedAtMs = 0;
@@ -2333,7 +2335,7 @@ async function runAutoTick(
         peakNetPct: oppPeakNetPct,
         heldMs: oldestHeldMs(),
         cfg: {
-          takeProfitPct: PROFILE_PARAMS[oppProfile].takeProfitPct,
+          takeProfitPct: oppTakeProfitPct,
           stopLossPct: oppStopLossPct,
           timeStopMs: PROFILE_PARAMS[oppProfile].timeStopMs,
           trailingArmPct: appConfig.oppTrailingArmPct,
@@ -2461,8 +2463,20 @@ async function runAutoTick(
           }
           return;
         }
+        if (verdict.candleTs === oppLastEntryCandleTs) {
+          if (pollCount % 5 === 0)
+            log("OPP padrão OK mas mesmo candle da última entrada — aguardando candle novo (anti snapshot defasado)");
+          return;
+        }
+        if (Date.now() / 1000 - verdict.candleTs > 150) {
+          if (pollCount % 5 === 0)
+            log(`OPP snapshot defasado: candle há ${(Date.now() / 1000 - verdict.candleTs).toFixed(0)}s — sem entrada`);
+          return;
+        }
+        oppLastEntryCandleTs = verdict.candleTs;
         oppProfile = verdict.profile;
         oppStopLossPct = verdict.stopLossPct;
+        oppTakeProfitPct = verdict.takeProfitPct;
         const scale =
           PROFILE_PARAMS[oppProfile].lotScaleOnWin && oppWinStreak > 0
             ? Math.min(2, 1 + 0.5 * oppWinStreak)
