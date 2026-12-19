@@ -119,6 +119,8 @@ export async function runScannerShadow(
   let pastDeadline = false;
   let targetReached = false; // meta atingida: sem entradas, aguardando slots
   let roundDone = false;
+  let entriesInFlight = 0;
+  let sellAbandoned = false;
   // Gecko free pune burst: orçamento baixo + espaçamento de 4s entre calls.
   const geckoBudget = new RateBudget(cfg.geckoBudgetPerMin, 60_000, 5_000);
   const dexBudget = new RateBudget(cfg.dexBudgetPerMin, 60_000, 500);
@@ -229,6 +231,7 @@ export async function runScannerShadow(
             }
             await sleep(attempt * 3_000);
           }
+          sellAbandoned = true;
           journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, tokensRaw: slot.tokensRaw });
           console.error(`[shadow] ALARME venda falhou 5x ${slot.symbol} ${slot.mint} — vender manualmente`);
         })().finally(() => sellingMints.delete(slot.mint));
@@ -407,7 +410,7 @@ export async function runScannerShadow(
     for (const challenger of challengers) {
       if (rotationsInLastMin(nowMs) >= MAX_ROTATIONS_PER_MIN) return;
       const worst = [...watch.values()]
-        .filter((t) => t.state === "WATCH")
+        .filter((t) => t.state === "WATCH" && !slots.has(t.mint))
         .sort((a, b) => a.cheapScore - b.cheapScore)[0];
       if (!worst || !shouldReplace(worst, challenger, nowMs)) return;
       removeFromWatch(worst, "substituido_por_merito");
@@ -675,12 +678,13 @@ export async function runScannerShadow(
       calmo: { tp: 2, sl: 3 },
     };
     const tpsl = profileTpSl[signalProfile] ?? { tp: verdict.takeProfitPct, sl: verdict.stopLossPct };
+    entriesInFlight++;
     let liveTokensRaw: string | undefined;
     let entryPriceUsd = swap.priceUsd;
     if (cfg.live) {
       if (process.env.SCANNER_LIVE_CONFIRM !== "1") {
         journal("live_blocked", { symbol: token.symbol, mint: token.mint, reason: "SCANNER_LIVE_CONFIRM!=1" });
-        return;
+        entriesInFlight--; return;
       }
       const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
       const buy = await executeLiveSwap({
@@ -692,9 +696,25 @@ export async function runScannerShadow(
         signature: buy.signature, dryRun: buy.dryRun, error: buy.error,
         tokensRaw: buy.fill?.tokensRaw,
       });
-      if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; return; }
+      if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return; }
       liveTokensRaw = buy.fill?.tokensRaw;
       if (buy.fill?.fillUsd && buy.fill.fillUsd > 0) entryPriceUsd = buy.fill.fillUsd;
+    }
+    entriesInFlight--;
+    if (targetReached || pastDeadline || stopped) {
+      journal("entrada_descartada_encerrando", { symbol: token.symbol, mint: token.mint });
+      if (cfg.live && liveTokensRaw) {
+        const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
+        sellingMints.add(token.mint);
+        const sp = executeLiveSwap({ mint: token.mint, side: "sell", midUsd: entryPriceUsd,
+          notionalUsd: risk.lotSol * solPx, tokensRaw: liveTokensRaw, reason: "scanner_entrada_descartada" })
+          .then((sell) => journal(sell.ok ? "live_sell" : "live_sell_failed",
+            { symbol: token.symbol, mint: token.mint, reason: "entrada_descartada", dryRun: sell.dryRun, error: sell.error }))
+          .catch((err) => journal("live_sell_failed", { symbol: token.symbol, mint: token.mint, error: String(err) }))
+          .finally(() => sellingMints.delete(token.mint));
+        pendingLiveSells.add(sp); void sp.finally(() => pendingLiveSells.delete(sp));
+      }
+      return;
     }
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
@@ -786,7 +806,7 @@ export async function runScannerShadow(
         targetReached = true;
         journal("meta_lucro_atingida", { targetSol: target, pnlSol: summary.slotPnlSimSol, slotsOpen: slots.size });
       }
-      if (targetReached && slots.size === 0 && sellingMints.size === 0) {
+      if (targetReached && slots.size === 0 && sellingMints.size === 0 && entriesInFlight === 0 && !sellAbandoned) {
         if (summary.slotPnlSimSol >= target) {
           journal("meta_lucro_confirmada_encerrando", { targetSol: target, pnlSol: summary.slotPnlSimSol });
           roundDone = true;
@@ -879,6 +899,7 @@ export async function runScannerShadow(
   // Fim da rodada conforme política escolhida (dinheiro real: explícito).
   // sell-all: vende tudo a mercado. hold: não vende, posição fica na carteira.
   // continue: loop só sai com slots vazios; Parar manual vende tudo (segurança).
+  clearInterval(slotTimer);
   const openAtEnd = [...slots.values()];
   const flatten = stopped ? stopSell : endPolicy === "sell-all";
   if (flatten) checkSlots(Date.now(), stopped ? "parada_manual" : "fim_rodada_vender_tudo");
@@ -899,7 +920,6 @@ export async function runScannerShadow(
   summary.finalWatchlist = [...watch.values()].map((t) => ({
     symbol: t.symbol, mint: t.mint, state: t.state,
   }));
-  clearInterval(slotTimer);
   journal("summary", { ...summary });
   writeState(false);
   process.removeListener("SIGINT", onSignal);

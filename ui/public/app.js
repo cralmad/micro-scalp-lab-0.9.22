@@ -35,7 +35,8 @@ async function tick(){
       `<span class="badge2 ${s.mode==="live"?"live":"paper"}">${s.mode.toUpperCase()}</span>`+
       (s.mode==="live"?`<span class="badge2 ${s.dryRun?"dry":"live"}">${s.dryRun?"DRY-RUN (não envia)":"LIVE REAL"}</span>`:"")+
       `<span class="badge2">Discovery ${s.discoveryPaused?"PAUSADO (slots cheios)":"buscando"}</span>`+
-      `<span class="badge2">Slots ${s.slots.length}/3</span>`;
+      `<span class="badge2">Slots ${s.slots.length}/3</span>`+
+      (s.profitTargetSol>0?`<span class="badge2 ${s.targetReached?"dry":""}">Meta ${fmt(s.summary?.slotPnlSimSol,4)} / ${fmt(s.profitTargetSol,4)} SOL${s.targetReached?" — atingida, aguardando slots":""}</span>`:"");
     const rest=Math.max(0,Math.round((s.deadlineMs-Date.now())/1000));
     $("meta").textContent=`Atualizado ${new Date(s.updatedAt).toLocaleTimeString("pt-BR")} · restam ${Math.floor(rest/60)}min${rest%60}s · journal ${s.journalPath}`;
     $("slots").innerHTML=s.slots.length?s.slots.map(x=>`<div class="card">
