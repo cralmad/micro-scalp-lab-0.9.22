@@ -72,3 +72,55 @@ export async function fetchOpportunityCandles(
   }
   return candles;
 }
+
+export interface LastSwap {
+  tsMs: number;
+  priceUsd: number;
+  kind: string;
+  volumeUsd: number;
+}
+const swapCache = new Map<string, { at: number; swap: LastSwap | null }>();
+const SWAP_CACHE_MS = 4_000;
+
+/**
+ * Último swap real do pool (GeckoTerminal trades). Auditoria 2026-12-19:
+ * mid de decisão divergia mediana 4,24% do último swap e inflava o lucro
+ * paper. Gate de entrada usa isto p/ não decidir sobre preço defasado.
+ * Retorna null se não houver swap parseável (caller bloqueia: fail-closed).
+ */
+export async function fetchLastSwap(
+  pool: string,
+  mint: string
+): Promise<LastSwap | null> {
+  const key = pool.trim();
+  const hit = swapCache.get(key);
+  if (hit && Date.now() - hit.at < SWAP_CACHE_MS) return hit.swap;
+  const url = `${GT}/networks/solana/pools/${key}/trades`;
+  const res = await fetchWithTimeout(url, {
+    headers: { accept: "application/json" },
+  });
+  if (!res.ok) throw new Error(`GeckoTerminal trades HTTP ${res.status}`);
+  const body = (await res.json()) as {
+    data?: { attributes?: Record<string, unknown> }[];
+  };
+  let best: LastSwap | null = null;
+  for (const t of body.data ?? []) {
+    const a = t.attributes ?? {};
+    const fromMint = a["from_token_address"] === mint;
+    const px = parseFloat(
+      String(fromMint ? a["price_from_in_usd"] : a["price_to_in_usd"])
+    );
+    const tsMs = Date.parse(String(a["block_timestamp"] ?? ""));
+    if (!(px > 0) || !Number.isFinite(tsMs)) continue;
+    if (!best || tsMs > best.tsMs) {
+      best = {
+        tsMs,
+        priceUsd: px,
+        kind: String(a["kind"] ?? "?"),
+        volumeUsd: parseFloat(String(a["volume_in_usd"])) || 0,
+      };
+    }
+  }
+  swapCache.set(key, { at: Date.now(), swap: best });
+  return best;
+}

@@ -114,6 +114,7 @@ function cappedPriorityFeeLamports(mult: number): number {
  * Buy: tokens ↑ → OK (parcial = delta real). Sell: tokens ↓/0 → OK.
  */
 async function resolveAmbiguousByChain(opts: {
+  mint?: string;
   side: Side;
   userPublicKey: string;
   balBefore: bigint | null;
@@ -159,7 +160,7 @@ async function resolveAmbiguousByChain(opts: {
       balAfter = await getMintBalanceRaw(
         conn,
         opts.userPublicKey,
-        appConfig.mint
+        (opts.mint ?? appConfig.mint)
       );
     } catch (err) {
       lastDetail = `bal probe: ${String(err)}`;
@@ -321,7 +322,7 @@ function buildFill(opts: {
 
 /** buildFill buscando deltas reais da sig (best effort) p/ caminhos inferidos. */
 async function buildFillWithDeltas(
-  opts: Parameters<typeof buildFill>[0] & { ownerBase58: string }
+  opts: Parameters<typeof buildFill>[0] & { ownerBase58: string; mint?: string }
 ): Promise<PaperFill> {
   let deltas: TxDeltas | null = opts.deltas ?? null;
   if (!deltas && opts.signature && !opts.dryRun) {
@@ -330,7 +331,7 @@ async function buildFillWithDeltas(
         heliusConnection(),
         opts.signature,
         opts.ownerBase58,
-        appConfig.mint
+        (opts.mint ?? appConfig.mint)
       );
     } catch {
       deltas = null;
@@ -350,6 +351,8 @@ async function buildFillWithDeltas(
  *   buy  + saldo aumentou → compra OK.
  */
 export async function executeLiveSwap(opts: {
+  /** Mint do slot (scanner multi-token); default (opts.mint ?? appConfig.mint). */
+  mint?: string;
   side: Side;
   midUsd: number;
   notionalUsd: number;
@@ -390,7 +393,7 @@ export async function executeLiveSwap(opts: {
   if (!dryRun) {
     try {
       const conn = heliusConnection();
-      balBefore = await getMintBalanceRaw(conn, userPublicKey, appConfig.mint);
+      balBefore = await getMintBalanceRaw(conn, userPublicKey, (opts.mint ?? appConfig.mint));
     } catch {
       balBefore = null;
     }
@@ -515,7 +518,7 @@ export async function executeLiveSwap(opts: {
           const bal = await getMintBalanceRaw(
             conn,
             userPublicKey,
-            appConfig.mint
+            (opts.mint ?? appConfig.mint)
           );
 
           if (opts.side === "buy") {
@@ -636,7 +639,7 @@ export async function executeLiveSwap(opts: {
 
     const quote = await fetchJupiterQuoteFull({
       side: opts.side,
-      mint: appConfig.mint,
+      mint: (opts.mint ?? appConfig.mint),
       notionalUsd: opts.notionalUsd,
       solPriceUsd: solPriceUsd(),
       tokenAmountRaw: opts.side === "sell" ? sellAmountRaw : opts.tokensRaw,
@@ -651,7 +654,7 @@ export async function executeLiveSwap(opts: {
           const bal = await getMintBalanceRaw(
             conn,
             userPublicKey,
-            appConfig.mint
+            (opts.mint ?? appConfig.mint)
           );
           if (bal === 0n || bal < balBefore / 2n) {
             // Token sumiu sem quote — venda anterior provavelmente landou
@@ -869,6 +872,7 @@ export async function executeLiveSwap(opts: {
     if (!dryRun && (sent.confirmationAmbiguous || sent.signature)) {
       try {
         const resolved = await resolveAmbiguousByChain({
+          mint: opts.mint,
           side: opts.side,
           userPublicKey,
           balBefore,
@@ -882,6 +886,7 @@ export async function executeLiveSwap(opts: {
 
         if (opts.side === "sell" && resolved.resolved === "sold") {
           const fill = await buildFillWithDeltas({
+            mint: opts.mint,
             side: opts.side,
             midUsd: opts.midUsd,
             notionalUsd: opts.notionalUsd,
@@ -927,6 +932,7 @@ export async function executeLiveSwap(opts: {
             outRaw = resolved.balAfter.toString();
           }
           const fill = await buildFillWithDeltas({
+            mint: opts.mint,
             side: opts.side,
             midUsd: opts.midUsd,
             notionalUsd: opts.notionalUsd,
@@ -979,7 +985,7 @@ export async function executeLiveSwap(opts: {
           const bal = await getMintBalanceRaw(
             conn,
             userPublicKey,
-            appConfig.mint
+            (opts.mint ?? appConfig.mint)
           );
           ghost = bal === 0n;
           if (!ghost && sellAmountRaw) {
@@ -1068,6 +1074,7 @@ export async function executeLiveSwap(opts: {
   if (!dryRun && lastSig) {
     try {
       const late = await resolveAmbiguousByChain({
+          mint: opts.mint,
         side: opts.side,
         userPublicKey,
         balBefore,
@@ -1089,6 +1096,7 @@ export async function executeLiveSwap(opts: {
           outRaw = (late.balAfter - balBefore).toString();
         }
         const fill = await buildFillWithDeltas({
+            mint: opts.mint,
           ownerBase58: userPublicKey,
           side: opts.side,
           midUsd: opts.midUsd,

@@ -1,0 +1,587 @@
+/**
+ * Núcleo puro do scanner shadow rotativo (sem rede, sem execução).
+ *
+ * Shadow = observa, classifica, rotaciona e registra onde TERIA entrado.
+ * Não simula posição nem PnL: isso é a etapa paper multi-token, separada.
+ * A decisão de entrada reaproveita evaluateOpportunity (v3.2) e o gate
+ * pelo último swap (divergência ≤2%, idade ≤60s, fail-closed).
+ */
+import type {
+  Candle1m,
+  DexFlowStats,
+  OpportunityVerdict,
+} from "../signals/opportunity.js";
+
+export type WatchState = "WATCH" | "HOT" | "COOLDOWN" | "DEAD";
+
+export interface Candidate {
+  /** Fonte dos números: liquidez Dex ≠ reserve Gecko, não comparar. */
+  source: "dex" | "gecko";
+  mint: string;
+  symbol: string;
+  pool: string;
+  priceUsd: number;
+  liquidityUsd: number;
+  flow: DexFlowStats;
+  cheapScore: number;
+  discoveredAtMs: number;
+  lastSeenAtMs: number;
+}
+
+export interface WatchToken extends Candidate {
+  liquiditySource: "dex" | "gecko";
+  state: WatchState;
+  enteredWatchAtMs: number;
+  peakLiquidityUsd: number;
+  candles: Candle1m[];
+  verdict: OpportunityVerdict | null;
+  lastCandleFetchAtMs: number;
+  nextCandleAtMs: number;
+  lowVolChecks: number;
+  lateralSinceMs: number | null;
+  everHot: boolean;
+  lastGateCandleTs: number;
+  lastGateAtMs: number;
+  cooldownUntilMs: number;
+  signals: number;
+}
+
+/** Score barato (só DexScreener) p/ ranking do reservatório/watchlist. */
+export function cheapScore(c: {
+  liquidityUsd: number;
+  volumeM5Usd: number | null;
+  buysM5: number | null;
+  sellsM5: number | null;
+  priceChangeM5Pct: number | null;
+}): number {
+  const vol = Math.max(0, c.volumeM5Usd ?? 0);
+  const txns = Math.max(0, (c.buysM5 ?? 0) + (c.sellsM5 ?? 0));
+  const liq = Math.max(0, c.liquidityUsd);
+  // Volume/fluxo dominam; liquidez é suporte, não oportunidade.
+  let score =
+    55 * Math.min(1, Math.log10(1 + vol) / Math.log10(1 + 60_000)) +
+    25 * Math.min(1, Math.log10(1 + txns) / Math.log10(1 + 400)) +
+    20 * Math.min(1, Math.log10(1 + liq) / Math.log10(1 + 150_000));
+  // Movimento m5 extremo costuma ser topo/colapso, não oscilação aproveitável.
+  const ch = Math.abs(c.priceChangeM5Pct ?? 0);
+  if (ch > 60) score -= Math.min(25, (ch - 60) / 4);
+  return Math.round(score * 10) / 10;
+}
+
+interface DexPair {
+  chainId?: string;
+  pairAddress?: string;
+  baseToken?: { address?: string; symbol?: string };
+  quoteToken?: { symbol?: string };
+  priceUsd?: string | number;
+  liquidity?: { usd?: number };
+  volume?: { m5?: number; h1?: number };
+  txns?: {
+    m5?: { buys?: number; sells?: number };
+    h1?: { buys?: number; sells?: number };
+  };
+  priceChange?: { m5?: number; h1?: number };
+}
+
+const numOrNull = (v: unknown): number | null => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
+/**
+ * Converte pares DexScreener em candidatos: só Solana/quote SOL, melhor
+ * pool por mint (maior ATIVIDADE/volume m5 — liquidez escolheu pool
+ * morto no shadow longo e cegou o verdict), filtros baratos.
+ */
+export function candidatesFromDexPairs(
+  pairs: unknown,
+  opts: { minLiquidityUsd: number; minVolumeM5Usd: number; nowMs: number }
+): Candidate[] {
+  if (!Array.isArray(pairs)) return [];
+  const best = new Map<string, Candidate>();
+  for (const raw of pairs as DexPair[]) {
+    if (raw?.chainId !== "solana") continue;
+    if (raw.quoteToken?.symbol !== "SOL") continue;
+    const mint = raw.baseToken?.address?.trim();
+    const pool = raw.pairAddress?.trim();
+    const priceUsd = Number(raw.priceUsd);
+    const liquidityUsd = Number(raw.liquidity?.usd ?? 0);
+    if (!mint || !pool || !(priceUsd > 0)) continue;
+    if (liquidityUsd < opts.minLiquidityUsd) continue;
+    const flow: DexFlowStats = {
+      volumeM5Usd: numOrNull(raw.volume?.m5),
+      volumeH1Usd: numOrNull(raw.volume?.h1),
+      buysM5: numOrNull(raw.txns?.m5?.buys),
+      sellsM5: numOrNull(raw.txns?.m5?.sells),
+      buysH1: numOrNull(raw.txns?.h1?.buys),
+      sellsH1: numOrNull(raw.txns?.h1?.sells),
+      priceChangeM5Pct: numOrNull(raw.priceChange?.m5),
+      priceChangeH1Pct: numOrNull(raw.priceChange?.h1),
+      liquidityUsd,
+    };
+    if ((flow.volumeM5Usd ?? 0) < opts.minVolumeM5Usd) continue;
+    const cand: Candidate = {
+      source: "dex",
+      mint,
+      symbol: raw.baseToken?.symbol?.trim() || mint.slice(0, 6),
+      pool,
+      priceUsd,
+      liquidityUsd,
+      flow,
+      cheapScore: cheapScore({
+        liquidityUsd,
+        volumeM5Usd: flow.volumeM5Usd,
+        buysM5: flow.buysM5,
+        sellsM5: flow.sellsM5,
+        priceChangeM5Pct: flow.priceChangeM5Pct,
+      }),
+      discoveredAtMs: opts.nowMs,
+      lastSeenAtMs: opts.nowMs,
+    };
+    const prev = best.get(mint);
+    if (
+      !prev ||
+      (cand.flow.volumeM5Usd ?? 0) > (prev.flow.volumeM5Usd ?? 0) ||
+      ((cand.flow.volumeM5Usd ?? 0) === (prev.flow.volumeM5Usd ?? 0) &&
+        cand.liquidityUsd > prev.liquidityUsd)
+    )
+      best.set(mint, cand);
+  }
+  return [...best.values()].sort((a, b) => b.cheapScore - a.cheapScore);
+}
+
+interface GeckoPool {
+  attributes?: {
+    address?: string;
+    name?: string;
+    base_token_price_usd?: string;
+    reserve_in_usd?: string;
+    volume_usd?: { m5?: string; h1?: string };
+    transactions?: {
+      m5?: { buys?: number; sells?: number };
+      h1?: { buys?: number; sells?: number };
+    };
+    price_change_percentage?: { m5?: string; h1?: string };
+  };
+  relationships?: {
+    base_token?: { data?: { id?: string } };
+    quote_token?: { data?: { id?: string } };
+  };
+}
+
+/**
+ * Candidatos de trending_pools/pools do GeckoTerminal (include=base_token,
+ * quote_token). Boosts/profiles do DexScreener sozinhos renderam só 3
+ * candidatos no 1º shadow real — estas fontes enchem o reservatório.
+ */
+export function candidatesFromGeckoPools(
+  body: unknown,
+  opts: { minLiquidityUsd: number; minVolumeM5Usd: number; nowMs: number }
+): Candidate[] {
+  const data = (body as { data?: GeckoPool[] })?.data ?? [];
+  const included =
+    (body as { included?: { id?: string; attributes?: Record<string, unknown> }[] })
+      ?.included ?? [];
+  const tokens = new Map(included.map((t) => [t.id, t.attributes ?? {}]));
+  const best = new Map<string, Candidate>();
+  for (const pool of data) {
+    const a = pool.attributes ?? {};
+    const base = tokens.get(pool.relationships?.base_token?.data?.id);
+    const quote = tokens.get(pool.relationships?.quote_token?.data?.id);
+    if (quote?.["symbol"] !== "SOL") continue;
+    const mint = String(base?.["address"] ?? "").trim();
+    const poolAddress = a.address?.trim();
+    const priceUsd = Number(a.base_token_price_usd);
+    const liquidityUsd = Number(a.reserve_in_usd ?? 0);
+    if (!mint || !poolAddress || !(priceUsd > 0)) continue;
+    if (liquidityUsd < opts.minLiquidityUsd) continue;
+    const flow: DexFlowStats = {
+      volumeM5Usd: numOrNull(a.volume_usd?.m5),
+      volumeH1Usd: numOrNull(a.volume_usd?.h1),
+      buysM5: numOrNull(a.transactions?.m5?.buys),
+      sellsM5: numOrNull(a.transactions?.m5?.sells),
+      buysH1: numOrNull(a.transactions?.h1?.buys),
+      sellsH1: numOrNull(a.transactions?.h1?.sells),
+      priceChangeM5Pct: numOrNull(a.price_change_percentage?.m5),
+      priceChangeH1Pct: numOrNull(a.price_change_percentage?.h1),
+      liquidityUsd,
+    };
+    if ((flow.volumeM5Usd ?? 0) < opts.minVolumeM5Usd) continue;
+    const cand: Candidate = {
+      source: "gecko",
+      mint,
+      symbol: String(base?.["symbol"] ?? mint.slice(0, 6)),
+      pool: poolAddress,
+      priceUsd,
+      liquidityUsd,
+      flow,
+      cheapScore: cheapScore({
+        liquidityUsd,
+        volumeM5Usd: flow.volumeM5Usd,
+        buysM5: flow.buysM5,
+        sellsM5: flow.sellsM5,
+        priceChangeM5Pct: flow.priceChangeM5Pct,
+      }),
+      discoveredAtMs: opts.nowMs,
+      lastSeenAtMs: opts.nowMs,
+    };
+    const prev = best.get(mint);
+    if (
+      !prev ||
+      (cand.flow.volumeM5Usd ?? 0) > (prev.flow.volumeM5Usd ?? 0) ||
+      ((cand.flow.volumeM5Usd ?? 0) === (prev.flow.volumeM5Usd ?? 0) &&
+        cand.liquidityUsd > prev.liquidityUsd)
+    )
+      best.set(mint, cand);
+  }
+  return [...best.values()].sort((a, b) => b.cheapScore - a.cheapScore);
+}
+
+export function toWatchToken(
+  c: Candidate,
+  nowMs: number,
+  nextCandleAtMs: number
+): WatchToken {
+  return {
+    ...c,
+    liquiditySource: c.source,
+    state: "WATCH",
+    enteredWatchAtMs: nowMs,
+    peakLiquidityUsd: c.liquidityUsd,
+    candles: [],
+    verdict: null,
+    lastCandleFetchAtMs: 0,
+    nextCandleAtMs,
+    lowVolChecks: 0,
+    lateralSinceMs: null,
+    everHot: false,
+    lastGateCandleTs: 0,
+    lastGateAtMs: 0,
+    cooldownUntilMs: 0,
+    signals: 0,
+  };
+}
+
+/** HOT = passou nos gates ou está a um fail de passar com oscilação viva. */
+export type AlternativeProfile = "fluxo" | "capitulacao";
+
+/**
+ * Perfis alternativos medidos na carteira do Adriano (2026-12-19):
+ * - fluxo: vol10 alto + subida constante de amplitude baixa, compra
+ *   perto do topo (FOLIO/TENEO: vol10 ~US$71k, amp ~1,5%, pos 0,84–0,90).
+ * - capitulacao: queda forte com volume explodindo (WHOSRIGHT:
+ *   t5 −30%, volAccel3m 3,9) — repique/DCA, risco de faca, separado.
+ * Amplitude/micro-dip são critério por perfil, não gate universal.
+ */
+export function alternativeProfile(
+  m: OpportunityVerdict["metrics"]
+): AlternativeProfile | null {
+  if (
+    m.vol10Usd >= 30_000 &&
+    m.trend5Pct >= 0 &&
+    (m.trend15Pct === null || m.trend15Pct >= 0) &&
+    m.posInRange >= 0.6 &&
+    m.amplitudePct <= 4 &&
+    m.efficiency3 >= 0.35 &&
+    (m.buyPressureM5 === null || m.buyPressureM5 >= 0.48)
+  )
+    return "fluxo";
+  if (
+    m.trend5Pct <= -15 &&
+    m.vol10Usd >= 20_000 &&
+    ((m.volAccel3m ?? 0) >= 1.5 || (m.volAccel1m ?? 0) >= 2) &&
+    m.microDip3Pct >= 15 &&
+    m.posInRange <= 0.4
+  )
+    return "capitulacao";
+  return null;
+}
+
+export function classifyWatchState(
+  verdict: OpportunityVerdict | null,
+  nowMs: number,
+  cooldownUntilMs: number
+): WatchState {
+  if (nowMs < cooldownUntilMs) return "COOLDOWN";
+  if (!verdict) return "WATCH";
+  if (verdict.pass || alternativeProfile(verdict.metrics)) return "HOT";
+  const m = verdict.metrics;
+  const near =
+    verdict.fails.length <= 1 &&
+    m.vol10Usd >= 15_000 &&
+    m.amplitudePct >= 4 &&
+    m.efficiency3 >= 0.2;
+  return near ? "HOT" : "WATCH";
+}
+
+export interface EvictionInput {
+  nowMs: number;
+  enteredWatchAtMs: number;
+  everHot: boolean;
+  liquidityUsd: number;
+  peakLiquidityUsd: number;
+  lowVolChecks: number;
+  lateralSinceMs: number | null;
+  verdict: OpportunityVerdict | null;
+  candles: Candle1m[];
+  state: WatchState;
+}
+
+export const MIN_DWELL_MS = 180_000;
+export const MAX_WATCH_WITHOUT_HOT_MS = 600_000;
+
+/**
+ * Motivo de expulsão da watchlist, ou null p/ manter. Morte evidente
+ * ignora o dwell mínimo; o resto espera 3min (anti-churn).
+ */
+export function evictionReason(t: EvictionInput): string | null {
+  const dwellMs = t.nowMs - t.enteredWatchAtMs;
+  const liqDropPct =
+    t.peakLiquidityUsd > 0
+      ? (1 - t.liquidityUsd / t.peakLiquidityUsd) * 100
+      : 0;
+  if (liqDropPct >= 45) return `liq_drop_${liqDropPct.toFixed(0)}pct`;
+  const last2 = t.candles.slice(-2);
+  if (last2.length === 2 && last2.every((c) => c.volumeUsd <= 0))
+    return "sem_volume_2_candles";
+  if (dwellMs < MIN_DWELL_MS) return null;
+  if (t.state === "HOT" || t.state === "COOLDOWN") return null;
+  const m = t.verdict?.metrics;
+  if (t.lowVolChecks >= 2) return "vol10_baixo_2_checks";
+  if (m && m.trend5Pct <= -15 && m.trend1Pct < 0)
+    return `colapso_t5_${m.trend5Pct.toFixed(1)}pct`;
+  if (
+    t.lateralSinceMs != null &&
+    t.nowMs - t.lateralSinceMs >= MIN_DWELL_MS &&
+    m &&
+    m.amplitudePct < 4
+  )
+    return "lateral_amplitude_colapsada";
+  if (!t.everHot && dwellMs >= MAX_WATCH_WITHOUT_HOT_MS)
+    return "10min_sem_hot";
+  return null;
+}
+
+/**
+ * Substituição por mérito: candidato precisa superar o pior da watchlist
+ * por margem (histerese) e o substituído precisa ter cumprido o dwell.
+ */
+export function shouldReplace(
+  worst: { cheapScore: number; enteredWatchAtMs: number; state: WatchState },
+  challenger: { cheapScore: number },
+  nowMs: number,
+  marginPct = 25
+): boolean {
+  if (worst.state === "HOT" || worst.state === "COOLDOWN") return false;
+  if (nowMs - worst.enteredWatchAtMs < MIN_DWELL_MS) return false;
+  return challenger.cheapScore >= worst.cheapScore * (1 + marginPct / 100);
+}
+
+export interface LastSwapGateInput {
+  decisionPriceUsd: number;
+  swap: { tsMs: number; priceUsd: number } | null;
+  nowMs: number;
+  maxDivergencePct?: number;
+  maxAgeMs?: number;
+}
+
+export interface LastSwapGateResult {
+  pass: boolean;
+  reason: string;
+  divergencePct: number | null;
+  ageMs: number | null;
+}
+
+/** Gate v3.2: divergência ≤2%, swap ≤60s, fail-closed sem swap. */
+export function lastSwapGate(input: LastSwapGateInput): LastSwapGateResult {
+  const maxDiv = input.maxDivergencePct ?? 2;
+  const maxAge = input.maxAgeMs ?? 60_000;
+  if (!input.swap || !(input.swap.priceUsd > 0))
+    return { pass: false, reason: "sem_swap_parseavel", divergencePct: null, ageMs: null };
+  const ageMs = input.nowMs - input.swap.tsMs;
+  const divergencePct =
+    Math.abs(input.decisionPriceUsd / input.swap.priceUsd - 1) * 100;
+  if (ageMs > maxAge)
+    return { pass: false, reason: `swap_velho_${Math.round(ageMs / 1000)}s`, divergencePct, ageMs };
+  if (divergencePct > maxDiv)
+    return { pass: false, reason: `divergencia_${divergencePct.toFixed(2)}pct`, divergencePct, ageMs };
+  return { pass: true, reason: "ok", divergencePct, ageMs };
+}
+
+/**
+ * Orçamento de requisições em janela deslizante + circuit breaker em 429.
+ * `tryAcquire` é puro (relógio injetado) p/ smoke offline; o loop de rede
+ * espera `waitMs` e tenta de novo.
+ */
+export class RateBudget {
+  private stamps: number[] = [];
+  private blockedUntilMs = 0;
+  private lastAcquireAtMs = 0;
+  total = 0;
+  rateLimited = 0;
+
+  constructor(
+    readonly maxPerWindow: number,
+    readonly windowMs = 60_000,
+    /** Espaçamento mínimo entre requisições (anti-burst/429). */
+    readonly minIntervalMs = 0
+  ) {}
+
+  tryAcquire(nowMs: number): { ok: boolean; waitMs: number } {
+    if (nowMs < this.blockedUntilMs)
+      return { ok: false, waitMs: this.blockedUntilMs - nowMs };
+    this.stamps = this.stamps.filter((t) => nowMs - t < this.windowMs);
+    if (this.stamps.length >= this.maxPerWindow) {
+      const oldest = this.stamps[0]!;
+      return { ok: false, waitMs: oldest + this.windowMs - nowMs };
+    }
+    if (nowMs - this.lastAcquireAtMs < this.minIntervalMs)
+      return { ok: false, waitMs: this.minIntervalMs - (nowMs - this.lastAcquireAtMs) };
+    this.lastAcquireAtMs = nowMs;
+    this.stamps.push(nowMs);
+    this.total++;
+    return { ok: true, waitMs: 0 };
+  }
+
+  /** 429: pausa o orçamento inteiro (sem retry em massa). */
+  trip(nowMs: number, retryAfterMs = 60_000): void {
+    this.rateLimited++;
+    this.blockedUntilMs = Math.max(this.blockedUntilMs, nowMs + retryAfterMs);
+  }
+
+  usedInWindow(nowMs: number): number {
+    return this.stamps.filter((t) => nowMs - t < this.windowMs).length;
+  }
+}
+
+/** Parse OHLCV GeckoTerminal (mesmo formato de opportunity-feed). */
+export function candlesFromGecko(body: unknown): Candle1m[] {
+  const list =
+    (body as { data?: { attributes?: { ohlcv_list?: unknown[] } } })?.data
+      ?.attributes?.ohlcv_list ?? [];
+  const candles: Candle1m[] = [];
+  for (const row of list) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const c: Candle1m = {
+      ts: Number(row[0]),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volumeUsd: Number(row[5]),
+    };
+    if (c.ts > 0 && c.close > 0) candles.push(c);
+  }
+  return candles.sort((a, b) => a.ts - b.ts);
+}
+
+/** Último swap real do pool a partir do payload GeckoTerminal /trades. */
+export function lastSwapFromGecko(
+  body: unknown,
+  mint: string
+): {
+  tsMs: number;
+  priceUsd: number;
+  kind: string;
+  volumeUsd: number;
+  txHash: string | null;
+} | null {
+  const data =
+    (body as { data?: { attributes?: Record<string, unknown> }[] })?.data ??
+    [];
+  let best: {
+    tsMs: number;
+    priceUsd: number;
+    kind: string;
+    volumeUsd: number;
+    txHash: string | null;
+  } | null = null;
+  for (const t of data) {
+    const a = t.attributes ?? {};
+    const fromMint = a["from_token_address"] === mint;
+    const priceUsd = parseFloat(
+      String(fromMint ? a["price_from_in_usd"] : a["price_to_in_usd"])
+    );
+    const tsMs = Date.parse(String(a["block_timestamp"] ?? ""));
+    if (!(priceUsd > 0) || !Number.isFinite(tsMs)) continue;
+    if (!best || tsMs > best.tsMs) {
+      best = {
+        tsMs,
+        priceUsd,
+        kind: String(a["kind"] ?? "?"),
+        volumeUsd: parseFloat(String(a["volume_in_usd"])) || 0,
+        txHash: a["tx_hash"] ? String(a["tx_hash"]) : null,
+      };
+    }
+  }
+  return best;
+}
+
+export interface RiskAssessment {
+  score: number;
+  tier: "baixo" | "medio" | "alto" | "extremo";
+  factors: string[];
+  /** Lote simulado por slot (SOL): risco regula tamanho, não exclui. */
+  lotSol: number;
+  maxExposureMin: number;
+  slMultiplier: number;
+  reentryCooldownMin: number;
+}
+
+/**
+ * Risco anti-drenagem como REGULADOR, não exclusão (Adriano, 2026-12-19):
+ * toda boa oportunidade é eventual armadilha; filtro apertado mata
+ * oportunidade real. Pontos inseguros apertam SL, lote, exposição e
+ * reentrada — a oportunidade continua ocupando slot, monitorada.
+ */
+export function assessRisk(input: {
+  mintAuthorityActive: boolean | null;
+  freezeAuthorityActive: boolean | null;
+  liquidityUsd: number;
+  vol10Usd: number;
+  amplitudePct: number;
+  profile: string;
+  /** Jupiter audit.isSus (suplantador/suspeito): regula, não exclui. */
+  jupiterSus?: boolean;
+}): RiskAssessment {
+  const factors: string[] = [];
+  let score = 0;
+  if (input.mintAuthorityActive) { score += 2; factors.push("mint_authority_ativa"); }
+  if (input.freezeAuthorityActive) { score += 3; factors.push("freeze_authority_ativa"); }
+  if (input.mintAuthorityActive === null) { score += 1; factors.push("autoridades_desconhecidas"); }
+  if (input.liquidityUsd < 10_000) { score += 2; factors.push("liquidez_baixa"); }
+  else if (input.liquidityUsd < 25_000) { score += 1; factors.push("liquidez_media"); }
+  if (input.liquidityUsd > 0 && input.vol10Usd / input.liquidityUsd > 2) {
+    score += 1; factors.push("volume_desproporcional_liquidez_wash_like");
+  }
+  if (input.profile === "fluxo" && input.amplitudePct < 2) {
+    score += 1; factors.push("fluxo_amplitude_baixa_grind");
+  }
+  if (input.profile === "capitulacao") { score += 1; factors.push("capitulacao_faca"); }
+  if (input.jupiterSus) { score += 3; factors.push("jupiter_sus_suplantador"); }
+  const tier = score <= 1 ? "baixo" : score <= 3 ? "medio" : score <= 5 ? "alto" : "extremo";
+  const table = {
+    baixo:   { lotSol: 0.15, maxExposureMin: 15, slMultiplier: 1,    reentryCooldownMin: 2 },
+    medio:   { lotSol: 0.10, maxExposureMin: 10, slMultiplier: 0.75, reentryCooldownMin: 5 },
+    alto:    { lotSol: 0.05, maxExposureMin: 6,  slMultiplier: 0.5,  reentryCooldownMin: 10 },
+    extremo: { lotSol: 0.03, maxExposureMin: 3,  slMultiplier: 0.35, reentryCooldownMin: 15 },
+  } as const;
+  return { score, tier, factors, ...table[tier] };
+}
+
+/**
+ * Perfil nascimento: pool novo explosivo (PQAI/Banthropic) não tem 8
+ * candles — exigir histórico é cegueira. Fluxo Dex forte basta p/ slot,
+ * com risco regulando lote/exposição. Adriano: probe + DCA no dip.
+ */
+export function nascimentoProfile(flow: {
+  volumeM5Usd: number | null; buysM5: number | null; sellsM5: number | null;
+  priceChangeM5Pct: number | null;
+}, liquidityUsd: number): boolean {
+  const vol = flow.volumeM5Usd ?? 0;
+  const buys = flow.buysM5 ?? 0, sells = flow.sellsM5 ?? 0;
+  const txns = buys + sells;
+  const chg = flow.priceChangeM5Pct ?? 0;
+  return vol >= 10_000 && txns >= 250 && liquidityUsd >= 8_000 &&
+    buys / Math.max(1, txns) >= 0.48 && chg >= -30 && chg <= 40; // ANY: vol10,3k/tend-16,9% rendeu +15,8% na carteira
+}
