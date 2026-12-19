@@ -239,7 +239,7 @@ export async function runScannerShadow(
       // antes de virar preço artificial sem rota (GEN 2026-12-19).
       else if (pnlPct > Math.max(25, slot.tpPct * 4)) reason = "salto_preco_suspeito_drenagem";
       else if (pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
-      else if (pnlPct >= slot.tpPct) reason = "take_profit";
+      else if (pnlPct >= Math.max(slot.tpPct - Math.floor(ageMin / 3) * 0.5, 1)) reason = "take_profit";
       else if (ageMin >= 30) reason = "exposicao_maxima_30min";
       else if (ageMin >= slot.risk.maxExposureMin + slot.extendedMin) {
         // Adriano: tempo não é motivo; sair só com lateral-para-baixo
@@ -916,7 +916,8 @@ export async function runScannerShadow(
     const buyOverheadSol = buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : risk.lotSol * 0.016;
     const sellCostPct = 0.8 + Math.min(3, (risk.lotSol * solPriceUsd() / Math.max(1, token.liquidityUsd)) * 100);
     const dragPct = (buyOverheadSol / risk.lotSol) * 100 + sellCostPct;
-    const tpPctNet = tpsl.tp + dragPct;
+    const tpRiskMult = risk.tier === "extremo" ? 0.45 : risk.tier === "alto" ? 0.6 : 1;
+    const tpPctNet = tpsl.tp * tpRiskMult + dragPct;
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       entryPriceUsd, entryLiquidityUsd: token.liquidityUsd, entryLiquiditySource: token.liquiditySource,
