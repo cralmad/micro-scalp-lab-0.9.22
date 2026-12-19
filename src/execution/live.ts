@@ -82,6 +82,8 @@ export interface LiveExecResult {
   attempts?: number;
   /** Amount raw efetivamente cotado (após clamp ao saldo). */
   effectiveTokensRaw?: string;
+  /** Saldo raw do mint antes do swap (baseline p/ resolver amount por delta). */
+  balBeforeRaw?: string;
   /** Classe de erro p/ recovery distinta no caller (L1 cooldown / circuit). */
   errorClass?: LiveErrorClass;
 }
@@ -97,6 +99,22 @@ function solPriceUsd(): number {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * Saldo raw do mint na carteira configurada, ou null sem chave/RPC.
+ * Scanner usa como baseline pré-compra p/ resolver tokensRaw pelo delta
+ * quando o fill vem sem amount válido — nunca chutar o saldo inteiro,
+ * que pode incluir tokens comprados manualmente pelo dono.
+ */
+export async function walletMintBalanceRaw(mint: string): Promise<bigint | null> {
+  if (!hasPrivateKeyConfigured()) return null;
+  try {
+    const owner = publicKeyBase58(loadKeypairFromEnv());
+    return await getMintBalanceRaw(heliusConnection(), owner, mint);
+  } catch {
+    return null;
+  }
 }
 
 /** Cap de priority fee no retry (free RPC — não explode fee). */
@@ -552,6 +570,7 @@ export async function executeLiveSwap(opts: {
               );
               return {
                 ok: true,
+                balBeforeRaw: balBefore?.toString(),
                 fill,
                 dryRun: false,
                 signature: lastSig,
@@ -585,6 +604,7 @@ export async function executeLiveSwap(opts: {
                 );
                 return {
                   ok: true,
+                  balBeforeRaw: balBefore?.toString(),
                   fill,
                   dryRun: false,
                   signature: lastSig,
@@ -678,6 +698,7 @@ export async function executeLiveSwap(opts: {
             );
             return {
               ok: true,
+              balBeforeRaw: balBefore?.toString(),
               fill,
               dryRun: false,
               signature: lastSig,
@@ -856,6 +877,7 @@ export async function executeLiveSwap(opts: {
       }
       return {
         ok: true,
+        balBeforeRaw: balBefore?.toString(),
         fill,
         dryRun: !!sent.dryRun || dryRun,
         signature: sent.signature,
@@ -907,6 +929,7 @@ export async function executeLiveSwap(opts: {
           );
           return {
             ok: true,
+            balBeforeRaw: balBefore?.toString(),
             fill,
             dryRun: false,
             signature: sent.signature,
@@ -952,6 +975,7 @@ export async function executeLiveSwap(opts: {
           );
           return {
             ok: true,
+            balBeforeRaw: balBefore?.toString(),
             fill,
             dryRun: false,
             signature: sent.signature,
@@ -1125,6 +1149,7 @@ export async function executeLiveSwap(opts: {
         );
         return {
           ok: true,
+          balBeforeRaw: balBefore?.toString(),
           fill,
           dryRun: false,
           signature: lastSig,

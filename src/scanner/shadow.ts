@@ -13,7 +13,7 @@ import {
   type OpportunityConfig,
 } from "../signals/opportunity.js";
 import { fetchWithTimeout, sleep } from "../market/http-retry.js";
-import { executeLiveSwap } from "../execution/live.js";
+import { executeLiveSwap, walletMintBalanceRaw } from "../execution/live.js";
 import {
   RateBudget,
   alternativeProfile,
@@ -139,6 +139,8 @@ export async function runScannerShadow(
     entryPriceUsd: number; entryLiquidityUsd: number; openedAtMs: number;
     tpPct: number; slPct: number; risk: RiskAssessment;
     samples: { t: number; pnl: number }[]; extendedMin: number; tokensRaw?: string; buyCostSol?: number;
+    /** Saldo raw do mint ANTES da compra: baseline p/ resolver tokensRaw por delta. */
+    balBeforeRaw?: string; liveDryRun?: boolean;
   }
   const slots = new Map<string, Slot>();
   /** Vendas live em voo: o processo só encerra depois de todas resolverem. */
@@ -163,6 +165,29 @@ export async function runScannerShadow(
     } catch { /* desconhecido = fator de risco, não exclusão */ }
     mintAuthCache.set(mint, out);
     return out;
+  }
+
+  /** tokensRaw utilizável p/ vender: inteiro positivo. "0"/ausente = não vende. */
+  function validTokensRaw(raw?: string): string | undefined {
+    if (!raw) return undefined;
+    try { return BigInt(raw) > 0n ? raw : undefined; } catch { return undefined; }
+  }
+
+  /**
+   * Fill sem tokensRaw válido: resolve pelo delta on-chain contra o saldo
+   * pré-compra. Sem baseline, NÃO chuta o saldo inteiro (pode incluir
+   * compra manual do dono no mesmo mint) — retorna undefined p/ alarme.
+   */
+  async function resolveTokensRaw(mint: string, balBeforeRaw?: string): Promise<string | undefined> {
+    if (balBeforeRaw == null) return undefined;
+    let before: bigint;
+    try { before = BigInt(balBeforeRaw); } catch { return undefined; }
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const bal = await walletMintBalanceRaw(mint);
+      if (bal != null && bal > before) return (bal - before).toString();
+      if (attempt < 3) await sleep(2_000);
+    }
+    return undefined;
   }
 
   function checkSlots(nowMs: number, forceReason?: string): void {
@@ -212,10 +237,26 @@ export async function runScannerShadow(
         liqDropPct: Math.round(liqDropPct),
       });
       console.log(`[shadow] SLOT_LIBERADO ${slot.symbol} motivo=${reason} pnl=${pnlPct.toFixed(2)}%`);
-      if (cfg.live && slot.tokensRaw) {
+      if (cfg.live) {
         const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
         sellingMints.add(slot.mint);
         const sellPromise = (async () => {
+          // Fill sem tokensRaw válido não pode fechar o slot em silêncio:
+          // resolve pelo delta on-chain ou alarma como venda abandonada.
+          if (!validTokensRaw(slot.tokensRaw)) {
+            slot.tokensRaw = await resolveTokensRaw(slot.mint, slot.balBeforeRaw);
+            journal(slot.tokensRaw ? "live_tokens_raw_resolvido" : "live_tokens_raw_irresolvivel", {
+              symbol: slot.symbol, mint: slot.mint, tokensRaw: slot.tokensRaw, dryRun: slot.liveDryRun,
+            });
+          }
+          if (!slot.tokensRaw) {
+            if (!slot.liveDryRun) {
+              sellAbandoned = true;
+              journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, motivo: "tokens_raw_irresolvivel" });
+              console.error(`[shadow] ALARME ${slot.symbol} ${slot.mint} sem tokensRaw resolvível — vender manualmente`);
+            }
+            return;
+          }
           for (let attempt = 1; attempt <= 5; attempt++) {
             try {
               const sell = await executeLiveSwap({
@@ -688,6 +729,8 @@ export async function runScannerShadow(
     const tpsl = profileTpSl[signalProfile] ?? { tp: verdict.takeProfitPct, sl: verdict.stopLossPct };
     entriesInFlight++;
     let liveTokensRaw: string | undefined;
+    let balBeforeRaw: string | undefined;
+    let liveDryRun: boolean | undefined;
     let entryPriceUsd = swap.priceUsd;
     let buyCostSol: number | undefined;
     if (cfg.live) {
@@ -696,29 +739,57 @@ export async function runScannerShadow(
         entriesInFlight--; return;
       }
       const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
-      const buy = await executeLiveSwap({
-        mint: token.mint, side: "buy", midUsd: swap.priceUsd,
-        notionalUsd: risk.lotSol * solPx, reason: `scanner_slot_${signalProfile}`,
-      });
+      let buy;
+      try {
+        buy = await executeLiveSwap({
+          mint: token.mint, side: "buy", midUsd: swap.priceUsd,
+          notionalUsd: risk.lotSol * solPx, reason: `scanner_slot_${signalProfile}`,
+        });
+      } catch (err) {
+        journal("live_buy_failed", { symbol: token.symbol, mint: token.mint, error: String(err) });
+        token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return;
+      }
+      liveDryRun = buy.dryRun;
+      // Baseline pré-compra vem do executor: se o fill vier sem tokensRaw
+      // válido, o amount da venda sai do delta on-chain, nunca do saldo inteiro.
+      balBeforeRaw = buy.balBeforeRaw;
+      liveTokensRaw = validTokensRaw(buy.fill?.tokensRaw);
+      if (buy.ok && !liveTokensRaw && !buy.dryRun) {
+        liveTokensRaw = await resolveTokensRaw(token.mint, balBeforeRaw);
+        journal(liveTokensRaw ? "live_tokens_raw_resolvido" : "live_tokens_raw_irresolvivel", {
+          symbol: token.symbol, mint: token.mint, tokensRaw: liveTokensRaw,
+        });
+      }
       journal(buy.ok ? "live_buy" : "live_buy_failed", {
         symbol: token.symbol, mint: token.mint, lotSol: risk.lotSol,
         signature: buy.signature, dryRun: buy.dryRun, error: buy.error,
-        tokensRaw: buy.fill?.tokensRaw,
+        tokensRaw: liveTokensRaw ?? buy.fill?.tokensRaw,
       });
       if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return; }
-      liveTokensRaw = buy.fill?.tokensRaw;
       buyCostSol = buy.fill?.costSol;
     }
     entriesInFlight--;
     if (targetReached || pastDeadline || stopped) {
       journal("entrada_descartada_encerrando", { symbol: token.symbol, mint: token.mint });
-      if (cfg.live && liveTokensRaw) {
+      if (cfg.live) {
         const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
         sellingMints.add(token.mint);
-        const sp = executeLiveSwap({ mint: token.mint, side: "sell", midUsd: entryPriceUsd,
-          notionalUsd: risk.lotSol * solPx, tokensRaw: liveTokensRaw, reason: "scanner_entrada_descartada" })
-          .then((sell) => journal(sell.ok ? "live_sell" : "live_sell_failed",
-            { symbol: token.symbol, mint: token.mint, reason: "entrada_descartada", dryRun: sell.dryRun, error: sell.error }))
+        const sp = (async () => {
+          const raw = liveTokensRaw ?? await resolveTokensRaw(token.mint, balBeforeRaw);
+          if (!raw) {
+            if (!liveDryRun) {
+              sellAbandoned = true;
+              journal("live_sell_abandonada_ALARME", { symbol: token.symbol, mint: token.mint, motivo: "tokens_raw_irresolvivel_entrada_descartada" });
+              console.error(`[shadow] ALARME ${token.symbol} ${token.mint} sem tokensRaw resolvível — vender manualmente`);
+            }
+            return;
+          }
+          const sell = await executeLiveSwap({ mint: token.mint, side: "sell", midUsd: entryPriceUsd,
+            notionalUsd: risk.lotSol * solPx, tokensRaw: raw, reason: "scanner_entrada_descartada" });
+          journal(sell.ok ? "live_sell" : "live_sell_failed",
+            { symbol: token.symbol, mint: token.mint, reason: "entrada_descartada", dryRun: sell.dryRun, error: sell.error });
+          if (!sell.ok && !sell.dryRun) sellAbandoned = true;
+        })()
           .catch((err) => journal("live_sell_failed", { symbol: token.symbol, mint: token.mint, error: String(err) }))
           .finally(() => sellingMints.delete(token.mint));
         pendingLiveSells.add(sp); void sp.finally(() => pendingLiveSells.delete(sp));
@@ -737,6 +808,7 @@ export async function runScannerShadow(
       entryPriceUsd, entryLiquidityUsd: token.liquidityUsd,
       openedAtMs: Date.now(), tpPct: tpPctNet,
       slPct: tpsl.sl * risk.slMultiplier, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw, buyCostSol,
+      balBeforeRaw, liveDryRun,
     });
     summary.slotsOpened++;
     journal("slot_occupied", {
