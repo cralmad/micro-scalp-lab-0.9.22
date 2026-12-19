@@ -65,6 +65,10 @@ app.post("/api/scanner/start", (req, res) => {
   if (!Number.isFinite(baseLotSol) || baseLotSol < 0.01 || baseLotSol > 5) {
     res.status(400).json({ ok: false, error: "informe o lote base em SOL (0,01 a 5)" }); return;
   }
+  const profitTargetSol = req.body?.profitTargetSol === "" || req.body?.profitTargetSol == null ? 0 : Number(req.body.profitTargetSol);
+  if (!Number.isFinite(profitTargetSol) || profitTargetSol < 0 || profitTargetSol > 100) {
+    res.status(400).json({ ok: false, error: "alvo de lucro inválido (SOL)" }); return;
+  }
   const endPolicy = String(req.body?.endPolicy || "");
   if (!["sell-all", "hold", "continue"].includes(endPolicy)) {
     res.status(400).json({ ok: false, error: "escolha o que fazer ao fim do tempo" }); return;
@@ -81,7 +85,7 @@ app.post("/api/scanner/start", (req, res) => {
     }
   }
   const env = { ...process.env };
-  const args = ["src/scanner-shadow.ts", "--duration-ms", String(durationMs), "--watchlist", "12", "--end-policy", endPolicy, "--base-lot-sol", String(baseLotSol)];
+  const args = ["src/scanner-shadow.ts", "--duration-ms", String(durationMs), "--watchlist", "12", "--end-policy", endPolicy, "--base-lot-sol", String(baseLotSol), "--profit-target-sol", String(profitTargetSol)];
   if (mode === "paper") args.push("--paper");
   else {
     args.push("--live");

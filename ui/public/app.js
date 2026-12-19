@@ -18,7 +18,8 @@ function cfg(){const minutes=Number($("minutes").value),endPolicy=$("endPolicy")
 if(!baseLotSol||baseLotSol<0.01||baseLotSol>5){$("ctl").textContent="Erro: informe o lote base em SOL (0,01 a 5).";return null;}
 if(!minutes||minutes<1||minutes>240){$("ctl").textContent="Erro: informe o tempo da rodada em minutos (1 a 240).";return null;}
 if(!endPolicy){$("ctl").textContent="Erro: escolha o que fazer ao fim do tempo.";return null;}
-return{minutes,endPolicy,baseLotSol};}
+const profitTargetSol=$('profitTarget').value===''?0:Number($('profitTarget').value);
+return{minutes,endPolicy,baseLotSol,profitTargetSol};}
 const start=m=>{const c=cfg();if(c)post("/api/scanner/start",{mode:m,...c});};
 function stop(){const sell=confirm("Parar a rodada agora.\n\nOK = fechar todas as posições abertas (vender a mercado)\nCancelar = manter em Hold na carteira");post("/api/scanner/stop",{closePositions:sell});}
 function startLive(){const c=cfg();if(!c)return;const x=prompt("LIVE REAL com dinheiro real. Digite LIVE para confirmar:");if(x==="LIVE")post("/api/scanner/start",{mode:"live",confirm:"LIVE",...c});}

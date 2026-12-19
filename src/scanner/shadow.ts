@@ -53,6 +53,8 @@ export interface ScannerShadowConfig {
   /** Fim da rodada: vender tudo | hold (não vende) | continuar até saída automática. */
   endPolicy?: "sell-all" | "hold" | "continue";
   baseLotSol?: number;
+  /** Alvo de lucro líquido da rodada (SOL); 0/ausente = desligado. */
+  profitTargetSol?: number;
   opportunity: OpportunityConfig;
 }
 
@@ -115,6 +117,8 @@ export async function runScannerShadow(
   let deadlineMs = startedAtMs + cfg.durationMs;
   const endPolicy = cfg.endPolicy ?? "sell-all";
   let pastDeadline = false;
+  let targetReached = false; // meta atingida: sem entradas, aguardando slots
+  let roundDone = false;
   // Gecko free pune burst: orçamento baixo + espaçamento de 4s entre calls.
   const geckoBudget = new RateBudget(cfg.geckoBudgetPerMin, 60_000, 5_000);
   const dexBudget = new RateBudget(cfg.dexBudgetPerMin, 60_000, 500);
@@ -281,7 +285,7 @@ export async function runScannerShadow(
         mode: cfg.live ? "live" : cfg.paper ? "paper" : "shadow",
         dryRun: process.env.LIVE_DRY_RUN === "true",
         liveConfirm: process.env.SCANNER_LIVE_CONFIRM === "1",
-        discoveryPaused: slots.size >= MAX_SLOTS, endPolicy, pastDeadline,
+        discoveryPaused: slots.size >= MAX_SLOTS, endPolicy, pastDeadline, profitTargetSol: cfg.profitTargetSol ?? 0, targetReached,
         slots: [...slots.values()].map((slot) => {
           const price = latestPrice.get(slot.mint) ?? slot.entryPriceUsd;
           return { ...slot, samples: undefined, priceUsd: price,
@@ -588,7 +592,7 @@ export async function runScannerShadow(
       : alternativeProfile(verdict.metrics)
         ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
-    if (pastDeadline || sellingMints.has(token.mint)) return; // sem entradas novas / venda em voo
+    if (pastDeadline || targetReached || sellingMints.has(token.mint)) return; // sem entradas novas / venda em voo
     if (slots.has(token.mint)) return;
     if (slots.size >= MAX_SLOTS) {
       journal("signal_skipped_slots_full", { symbol: token.symbol, mint: token.mint });
@@ -775,7 +779,24 @@ export async function runScannerShadow(
     await gateAndSignal(token, Date.now());
   }
 
-  const slotTimer = setInterval(() => { try { checkSlots(Date.now()); writeState(true); } catch {} }, 3_000);
+  const slotTimer = setInterval(() => { try {
+      checkSlots(Date.now());
+      const target = cfg.profitTargetSol ?? 0;
+      if (target > 0 && !targetReached && summary.slotPnlSimSol >= target) {
+        targetReached = true;
+        journal("meta_lucro_atingida", { targetSol: target, pnlSol: summary.slotPnlSimSol, slotsOpen: slots.size });
+      }
+      if (targetReached && slots.size === 0 && sellingMints.size === 0) {
+        if (summary.slotPnlSimSol >= target) {
+          journal("meta_lucro_confirmada_encerrando", { targetSol: target, pnlSol: summary.slotPnlSimSol });
+          roundDone = true;
+        } else {
+          targetReached = false;
+          journal("meta_lucro_perdida_retomando", { targetSol: target, pnlSol: summary.slotPnlSimSol });
+        }
+      }
+      writeState(true);
+    } catch {} }, 3_000);
   journal("start", {
     durationMs: cfg.durationMs,
     watchlistSize: cfg.watchlistSize,
@@ -792,7 +813,7 @@ export async function runScannerShadow(
   let nextDexPollAtMs = startedAtMs + cfg.dexPollMs;
   let nextHeartbeatAtMs = startedAtMs + 30_000;
 
-  while (!stopped && (Date.now() < deadlineMs || (endPolicy === "continue" && slots.size > 0))) {
+  while (!stopped && !roundDone && (Date.now() < deadlineMs || (endPolicy === "continue" && slots.size > 0))) {
     const nowMs = Date.now();
     if (existsSync(stopFile)) {
       try { stopSell = JSON.parse(readFileSync(stopFile, "utf8")).closePositions !== false; } catch {}
