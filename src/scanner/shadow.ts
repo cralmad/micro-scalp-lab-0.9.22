@@ -6,7 +6,7 @@
  * entrado (would_enter) e o retorno forward do sinal. Paper multi-token
  * é a etapa seguinte, com portfólio/posições — fora daqui de propósito.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   evaluateOpportunity,
@@ -135,6 +135,7 @@ export async function runScannerShadow(
   const slots = new Map<string, Slot>();
   /** Vendas live em voo: o processo só encerra depois de todas resolverem. */
   const pendingLiveSells = new Set<Promise<void>>();
+  const sellingMints = new Set<string>();
   const mintAuthCache = new Map<string, { mint: boolean | null; freeze: boolean | null }>();
   let discoveryPausedLogged = false;
 
@@ -143,7 +144,7 @@ export async function runScannerShadow(
     if (cached) return cached;
     let out: { mint: boolean | null; freeze: boolean | null } = { mint: null, freeze: null };
     try {
-      const r = await fetch(process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com", {
+      const r = await fetch(process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com", { signal: AbortSignal.timeout(4_000),
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getAccountInfo",
           params: [mint, { encoding: "jsonParsed" }] }),
@@ -204,16 +205,28 @@ export async function runScannerShadow(
       console.log(`[shadow] SLOT_LIBERADO ${slot.symbol} motivo=${reason} pnl=${pnlPct.toFixed(2)}%`);
       if (cfg.live && slot.tokensRaw) {
         const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
-        const sellPromise = executeLiveSwap({
-          mint: slot.mint, side: "sell", midUsd: price ?? slot.entryPriceUsd,
-          notionalUsd: slot.risk.lotSol * solPx, tokensRaw: slot.tokensRaw,
-          reason: `scanner_slot_${reason}`,
-        }).then((sell) => journal(sell.ok ? "live_sell" : "live_sell_failed", {
-          symbol: slot.symbol, mint: slot.mint, reason,
-          signature: sell.signature, dryRun: sell.dryRun, error: sell.error,
-        })).catch((err) => journal("live_sell_failed", {
-          symbol: slot.symbol, mint: slot.mint, reason, error: String(err),
-        }));
+        sellingMints.add(slot.mint);
+        const sellPromise = (async () => {
+          for (let attempt = 1; attempt <= 5; attempt++) {
+            try {
+              const sell = await executeLiveSwap({
+                mint: slot.mint, side: "sell", midUsd: price ?? slot.entryPriceUsd,
+                notionalUsd: slot.risk.lotSol * solPx, tokensRaw: slot.tokensRaw,
+                reason: `scanner_slot_${reason}`,
+              });
+              journal(sell.ok ? "live_sell" : "live_sell_failed", {
+                symbol: slot.symbol, mint: slot.mint, reason, attempt,
+                signature: sell.signature, dryRun: sell.dryRun, error: sell.error,
+              });
+              if (sell.ok) return;
+            } catch (err) {
+              journal("live_sell_failed", { symbol: slot.symbol, mint: slot.mint, reason, attempt, error: String(err) });
+            }
+            await sleep(attempt * 3_000);
+          }
+          journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, tokensRaw: slot.tokensRaw });
+          console.error(`[shadow] ALARME venda falhou 5x ${slot.symbol} ${slot.mint} — vender manualmente`);
+        })().finally(() => sellingMints.delete(slot.mint));
         pendingLiveSells.add(sellPromise);
         void sellPromise.finally(() => pendingLiveSells.delete(sellPromise));
       }
@@ -260,7 +273,8 @@ export async function runScannerShadow(
     if (running && nowMs - lastStateAtMs < 2_000) return;
     lastStateAtMs = nowMs;
     try {
-      writeFileSync(join(dirname(cfg.journalPath), "state.json"), JSON.stringify({
+      const stateTmp = join(dirname(cfg.journalPath), "state.json.tmp");
+      writeFileSync(stateTmp, JSON.stringify({
         updatedAt: new Date(nowMs).toISOString(), running,
         startedAtMs, deadlineMs, journalPath: cfg.journalPath,
         mode: cfg.live ? "live" : cfg.paper ? "paper" : "shadow",
@@ -285,6 +299,7 @@ export async function runScannerShadow(
             dexRequests: dexBudget.total, dex429: dexBudget.rateLimited } },
         events: recentEvents.slice(-200),
       }));
+      renameSync(stateTmp, join(dirname(cfg.journalPath), "state.json"));
     } catch { /* UI é observadora: nunca derruba o scanner */ }
   };
 
@@ -400,6 +415,7 @@ export async function runScannerShadow(
   function checkEvictions(nowMs: number): void {
     let removed = false;
     for (const token of [...watch.values()]) {
+      if (slots.has(token.mint)) continue; // slot aberto nunca expulso
       const reason = evictionReason({ ...token, nowMs });
       if (!reason) continue;
       removeFromWatch(token, reason);
@@ -571,7 +587,7 @@ export async function runScannerShadow(
       : alternativeProfile(verdict.metrics)
         ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
-    if (pastDeadline) return; // fim da rodada: sem entradas novas
+    if (pastDeadline || sellingMints.has(token.mint)) return; // sem entradas novas / venda em voo
     if (slots.has(token.mint)) return;
     if (slots.size >= MAX_SLOTS) {
       journal("signal_skipped_slots_full", { symbol: token.symbol, mint: token.mint });
@@ -624,7 +640,7 @@ export async function runScannerShadow(
     const auth = await mintAuthorities(token.mint);
     let jupiterSus = false;
     try {
-      const r = await fetch(`https://lite-api.jup.ag/tokens/v2/search?query=${token.mint}`);
+      const r = await fetch(`https://lite-api.jup.ag/tokens/v2/search?query=${token.mint}`, { signal: AbortSignal.timeout(4_000) });
       const j: any = await r.json();
       jupiterSus = j?.[0]?.audit?.isSus === true;
     } catch { /* sem Jupiter, risco segue pelos outros fatores */ }
@@ -655,6 +671,7 @@ export async function runScannerShadow(
     };
     const tpsl = profileTpSl[signalProfile] ?? { tp: verdict.takeProfitPct, sl: verdict.stopLossPct };
     let liveTokensRaw: string | undefined;
+    let entryPriceUsd = swap.priceUsd;
     if (cfg.live) {
       if (process.env.SCANNER_LIVE_CONFIRM !== "1") {
         journal("live_blocked", { symbol: token.symbol, mint: token.mint, reason: "SCANNER_LIVE_CONFIRM!=1" });
@@ -672,10 +689,11 @@ export async function runScannerShadow(
       });
       if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; return; }
       liveTokensRaw = buy.fill?.tokensRaw;
+      if (buy.fill?.fillUsd && buy.fill.fillUsd > 0) entryPriceUsd = buy.fill.fillUsd;
     }
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
-      entryPriceUsd: swap.priceUsd, entryLiquidityUsd: token.liquidityUsd,
+      entryPriceUsd, entryLiquidityUsd: token.liquidityUsd,
       openedAtMs: Date.now(), tpPct: tpsl.tp,
       slPct: tpsl.sl * risk.slMultiplier, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw,
     });
@@ -756,6 +774,7 @@ export async function runScannerShadow(
     await gateAndSignal(token, Date.now());
   }
 
+  const slotTimer = setInterval(() => { try { checkSlots(Date.now()); writeState(true); } catch {} }, 3_000);
   journal("start", {
     durationMs: cfg.durationMs,
     watchlistSize: cfg.watchlistSize,
@@ -858,6 +877,7 @@ export async function runScannerShadow(
   summary.finalWatchlist = [...watch.values()].map((t) => ({
     symbol: t.symbol, mint: t.mint, state: t.state,
   }));
+  clearInterval(slotTimer);
   journal("summary", { ...summary });
   writeState(false);
   process.removeListener("SIGINT", onSignal);

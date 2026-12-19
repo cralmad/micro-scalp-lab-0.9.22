@@ -34,7 +34,7 @@ function bool(name: string, fallback: boolean): boolean {
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const durationMs = Math.min(
-  3_600_000,
+  240 * 60_000,
   Math.max(10_000, num("SCAN_DURATION_MS", 45 * 60_000, arg("--duration-ms")))
 );
 

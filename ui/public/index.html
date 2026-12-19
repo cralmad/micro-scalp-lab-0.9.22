@@ -4,19 +4,8 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>micro-scalp-lab · Scanner multi-token</title>
-<style>body{font-family:system-ui;margin:2rem auto;max-width:1100px;padding:0 1rem}button{padding:.5rem 1rem;border-radius:8px;cursor:pointer;font-weight:600}</style>
-<style>
-.badges{display:flex;gap:.5rem;flex-wrap:wrap;margin:.5rem 0}
-.badge2{padding:.2rem .6rem;border-radius:999px;border:1px solid #888;font-weight:600}
-.live{background:#7a1020;color:#fff}.paper{background:#14532d;color:#fff}
-.dry{background:#854d0e;color:#fff}.off{background:#333;color:#ccc}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.75rem}
-.card{border:1px solid #8884;border-radius:12px;padding:.75rem}
-.pos{color:#16a34a}.neg{color:#dc2626}
-.mono{font-family:monospace;font-size:.8em;word-break:break-all}
-details{margin:.75rem 0}summary{cursor:pointer;font-weight:700}
-table{border-collapse:collapse;width:100%}td,th{padding:.25rem .5rem;text-align:left;border-bottom:1px solid #8883}
-</style>
+<link rel="stylesheet" href="/app.css" />
+<link rel="stylesheet" href="/app.css" />
 </head>
 <body>
 <main class="wrap">
@@ -34,10 +23,10 @@ table{border-collapse:collapse;width:100%}td,th{padding:.25rem .5rem;text-align:
 </select></label>
 </div>
 <div class="badges">
-<button onclick="start('paper')">▶ Paper</button>
-<button onclick="start('live-dry')">▶ Live-dry</button>
-<button onclick="startLive()">▶ LIVE REAL</button>
-<button onclick="stop()">■ Parar</button>
+<button data-start="paper">▶ Paper</button>
+<button data-start="live-dry">▶ Live-dry</button>
+<button id="btnLive">▶ LIVE REAL</button>
+<button id="btnStop">■ Parar</button>
 </div><p id="ctl"></p>
 <div class="badges" id="badges"></div>
 <p id="meta"></p>
@@ -55,53 +44,6 @@ table{border-collapse:collapse;width:100%}td,th{padding:.25rem .5rem;text-align:
 <table><thead><tr><th>Hora</th><th>Evento</th><th>Token</th><th>Detalhe</th></tr></thead>
 <tbody id="events"></tbody></table></details>
 </main>
-<script>
-const $=id=>document.getElementById(id);
-async function post(u,b){const r=await fetch(u,{method:"POST",headers:{"content-type":"application/json","x-csrf-token":"1"},body:JSON.stringify(b||{})});const j=await r.json();$("ctl").textContent=j.ok?"OK: "+JSON.stringify(j):"Erro: "+j.error;tick();}
-function cfg(){const minutes=Number($("minutes").value),endPolicy=$("endPolicy").value;
-if(!minutes||minutes<1||minutes>240){$("ctl").textContent="Erro: informe o tempo da rodada em minutos (1 a 240).";return null;}
-if(!endPolicy){$("ctl").textContent="Erro: escolha o que fazer ao fim do tempo.";return null;}
-return{minutes,endPolicy};}
-const start=m=>{const c=cfg();if(c)post("/api/scanner/start",{mode:m,...c});};
-function stop(){const sell=confirm("Parar a rodada agora.\n\nOK = fechar todas as posições abertas (vender a mercado)\nCancelar = manter em Hold na carteira");post("/api/scanner/stop",{closePositions:sell});}
-function startLive(){const c=cfg();if(!c)return;const x=prompt("LIVE REAL com dinheiro real. Digite LIVE para confirmar:");if(x==="LIVE")post("/api/scanner/start",{mode:"live",confirm:"LIVE",...c});}
-const fmt=(n,d=2)=>n==null?"—":Number(n).toLocaleString("pt-BR",{maximumFractionDigits:d});
-const cls=n=>n>=0?"pos":"neg";
-async function tick(){
-  try{
-    const r=await fetch("/api/scanner/state"); const {state:s}=await r.json();
-    if(!s){$("meta").textContent="Nenhuma rodada registrada. Rode: npm run scanner:shadow -- --duration-ms 1800000 --watchlist 12 --paper";return;}
-    const stale=(Date.now()-new Date(s.updatedAt).getTime())>15000;
-    $("badges").innerHTML=
-      `<span class="badge2 ${s.running&&!stale?"paper":"off"}">${s.running&&!stale?"● RODANDO":"○ PARADO"}</span>`+
-      `<span class="badge2 ${s.mode==="live"?"live":"paper"}">${s.mode.toUpperCase()}</span>`+
-      (s.mode==="live"?`<span class="badge2 ${s.dryRun?"dry":"live"}">${s.dryRun?"DRY-RUN (não envia)":"LIVE REAL"}</span>`:"")+
-      `<span class="badge2">Discovery ${s.discoveryPaused?"PAUSADO (slots cheios)":"buscando"}</span>`+
-      `<span class="badge2">Slots ${s.slots.length}/3</span>`;
-    const rest=Math.max(0,Math.round((s.deadlineMs-Date.now())/1000));
-    $("meta").textContent=`Atualizado ${new Date(s.updatedAt).toLocaleTimeString("pt-BR")} · restam ${Math.floor(rest/60)}min${rest%60}s · journal ${s.journalPath}`;
-    $("slots").innerHTML=s.slots.length?s.slots.map(x=>`<div class="card">
-      <strong>${x.symbol}</strong> · ${x.profile} · risco ${x.risk?.tier??"—"}<br>
-      PnL <strong class="${cls(x.pnlPct)}">${fmt(x.pnlPct)}%</strong> · idade ${fmt(x.ageMin,1)}min${x.extendedMin?` (+${x.extendedMin}min estendido)`:""}<br>
-      Lote ${fmt(x.risk?.lotSol,3)} SOL · TP +${fmt(x.tpPct)}% · SL ${fmt(x.slPct)}%<br>
-      Entrada $${fmt(x.entryPriceUsd,8)} → $${fmt(x.priceUsd,8)}<br>
-      <span class="mono">${x.mint}</span></div>`).join("")
-      :"<p>Nenhum slot ocupado — Discovery buscando oportunidade.</p>";
-    const m=s.summary||{};
-    $("diag").innerHTML=`Sinais ${m.signals?.length??0} · slots abertos ${m.slotsOpened??0} · fechados ${m.slotsClosed??0} ·
-      PnL simulado/paper <strong class="${cls(m.slotPnlSimSol??0)}">${fmt(m.slotPnlSimSol,6)} SOL</strong> ·
-      discovery ${m.discoveryCycles??0} ciclos · rotações ${m.rotations??0} ·
-      Gecko ${m.api?.geckoRequests??0} req (${m.api?.gecko429??0}×429) · Dex ${m.api?.dexRequests??0} req (${m.api?.dex429??0}×429)`;
-    $("watch").innerHTML=(s.watchlist||[]).map(t=>`<tr><td><strong>${t.symbol}</strong></td><td>${t.state}</td>
-      <td>$${fmt(t.liquidityUsd,0)}</td><td>$${fmt(t.flow?.volumeM5Usd,0)}</td><td>${fmt(t.cheapScore,0)}</td>
-      <td>${t.verdict?(t.verdict.pass?"PASS "+(t.verdict.profile||""):"— "+(t.verdict.fails||[]).slice(0,2).join(", ")):"sem candle"}</td>
-      <td class="mono">${t.mint}</td></tr>`).join("");
-    $("events").innerHTML=(s.events||[]).slice().reverse().map(e=>`<tr>
-      <td>${new Date(e.ts).toLocaleTimeString("pt-BR")}</td><td><strong>${e.event}</strong></td>
-      <td>${e.symbol||""}</td><td class="mono">${[e.profile,e.reason,e.pnlPct!=null?fmt(e.pnlPct)+"%":"",e.pnlSimSol!=null?fmt(e.pnlSimSol,6)+" SOL":"",e.signature||"",e.mint||""].filter(Boolean).join(" · ")}</td></tr>`).join("");
-  }catch(err){$("meta").textContent="Erro ao ler estado: "+err;}
-}
-tick(); setInterval(tick,2000);
-</script>
+<script src="/app.js"></script>
 </body>
 </html>

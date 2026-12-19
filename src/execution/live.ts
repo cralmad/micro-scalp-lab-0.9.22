@@ -371,7 +371,8 @@ export async function executeLiveSwap(opts: {
 }): Promise<LiveExecResult> {
   const dryRun =
     appConfig.liveDryRun ||
-    (appConfig.mode === "live" && !hasPrivateKeyConfigured());
+    appConfig.mode !== "live" ||
+    !hasPrivateKeyConfigured();
 
   let userPublicKey: string;
   if (dryRun && !hasPrivateKeyConfigured()) {
@@ -716,7 +717,10 @@ export async function executeLiveSwap(opts: {
     lastRoute = quote.routeLabel;
     lastImpact = quote.priceImpactPct;
 
-    if (quote.priceImpactPct > appConfig.maxImpactPct) {
+    // Saída não pode ser refém do impacto: vender com impacto alto é
+    // melhor que ficar preso em token drenando (revisão 2026-12-19).
+    const impactLimit = opts.side === "sell" ? Math.max(appConfig.maxImpactPct, 15) : appConfig.maxImpactPct;
+    if (quote.priceImpactPct > impactLimit) {
       lastError = `impact ${quote.priceImpactPct.toFixed(3)}% > max ${appConfig.maxImpactPct}%`;
       lastErrorClass = "impact";
       return {
