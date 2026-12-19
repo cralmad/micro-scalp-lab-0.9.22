@@ -50,6 +50,8 @@ export interface ScannerShadowConfig {
   journalPath: string;
   paper?: boolean;
   live?: boolean;
+  /** Fim da rodada: vender tudo | hold (não vende) | continuar até saída automática. */
+  endPolicy?: "sell-all" | "hold" | "continue";
   opportunity: OpportunityConfig;
 }
 
@@ -109,7 +111,9 @@ export async function runScannerShadow(
   cfg: ScannerShadowConfig
 ): Promise<ScannerShadowSummary> {
   const startedAtMs = Date.now();
-  const deadlineMs = startedAtMs + cfg.durationMs;
+  let deadlineMs = startedAtMs + cfg.durationMs;
+  const endPolicy = cfg.endPolicy ?? "sell-all";
+  let pastDeadline = false;
   // Gecko free pune burst: orçamento baixo + espaçamento de 4s entre calls.
   const geckoBudget = new RateBudget(cfg.geckoBudgetPerMin, 60_000, 5_000);
   const dexBudget = new RateBudget(cfg.dexBudgetPerMin, 60_000, 500);
@@ -129,6 +133,8 @@ export async function runScannerShadow(
     samples: { t: number; pnl: number }[]; extendedMin: number; tokensRaw?: string;
   }
   const slots = new Map<string, Slot>();
+  /** Vendas live em voo: o processo só encerra depois de todas resolverem. */
+  const pendingLiveSells = new Set<Promise<void>>();
   const mintAuthCache = new Map<string, { mint: boolean | null; freeze: boolean | null }>();
   let discoveryPausedLogged = false;
 
@@ -150,7 +156,7 @@ export async function runScannerShadow(
     return out;
   }
 
-  function checkSlots(nowMs: number): void {
+  function checkSlots(nowMs: number, forceReason?: string): void {
     for (const slot of [...slots.values()]) {
       const price = latestPrice.get(slot.mint);
       const token = watch.get(slot.mint);
@@ -166,6 +172,7 @@ export async function runScannerShadow(
       // Pool drenado gera preço artificial astronômico (FOLIO/BANTHROPIC):
       // nunca é take-profit, é armadilha fechando.
       if (pnlPct > 100) reason = "drenagem_preco_artificial";
+      else if (forceReason) reason = forceReason;
       else if (liqDropPct >= 30) reason = `drenagem_liq_drop_${liqDropPct.toFixed(0)}pct`;
       else if (pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
       else if (pnlPct >= slot.tpPct) reason = "take_profit";
@@ -197,7 +204,7 @@ export async function runScannerShadow(
       console.log(`[shadow] SLOT_LIBERADO ${slot.symbol} motivo=${reason} pnl=${pnlPct.toFixed(2)}%`);
       if (cfg.live && slot.tokensRaw) {
         const solPx = Number(process.env.SOL_PRICE_USD ?? 150);
-        void executeLiveSwap({
+        const sellPromise = executeLiveSwap({
           mint: slot.mint, side: "sell", midUsd: price ?? slot.entryPriceUsd,
           notionalUsd: slot.risk.lotSol * solPx, tokensRaw: slot.tokensRaw,
           reason: `scanner_slot_${reason}`,
@@ -207,6 +214,8 @@ export async function runScannerShadow(
         })).catch((err) => journal("live_sell_failed", {
           symbol: slot.symbol, mint: slot.mint, reason, error: String(err),
         }));
+        pendingLiveSells.add(sellPromise);
+        void sellPromise.finally(() => pendingLiveSells.delete(sellPromise));
       }
     }
   }
@@ -257,7 +266,7 @@ export async function runScannerShadow(
         mode: cfg.live ? "live" : cfg.paper ? "paper" : "shadow",
         dryRun: process.env.LIVE_DRY_RUN === "true",
         liveConfirm: process.env.SCANNER_LIVE_CONFIRM === "1",
-        discoveryPaused: slots.size >= MAX_SLOTS,
+        discoveryPaused: slots.size >= MAX_SLOTS, endPolicy, pastDeadline,
         slots: [...slots.values()].map((slot) => {
           const price = latestPrice.get(slot.mint) ?? slot.entryPriceUsd;
           return { ...slot, samples: undefined, priceUsd: price,
@@ -559,6 +568,7 @@ export async function runScannerShadow(
       : alternativeProfile(verdict.metrics)
         ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
+    if (pastDeadline) return; // fim da rodada: sem entradas novas
     if (slots.has(token.mint)) return;
     if (slots.size >= MAX_SLOTS) {
       journal("signal_skipped_slots_full", { symbol: token.symbol, mint: token.mint });
@@ -759,8 +769,13 @@ export async function runScannerShadow(
   let nextDexPollAtMs = startedAtMs + cfg.dexPollMs;
   let nextHeartbeatAtMs = startedAtMs + 30_000;
 
-  while (!stopped && Date.now() < deadlineMs) {
+  while (!stopped && (Date.now() < deadlineMs || (endPolicy === "continue" && slots.size > 0))) {
     const nowMs = Date.now();
+    if (!pastDeadline && nowMs >= deadlineMs) {
+      pastDeadline = true;
+      journal("fim_tempo_rodada", { endPolicy, slotsOpen: slots.size });
+      if (endPolicy === "continue") deadlineMs = nowMs + 24 * 3_600_000;
+    }
     checkSlots(nowMs);
     writeState(true);
     if (nowMs >= nextDiscoveryAtMs) {
@@ -812,9 +827,19 @@ export async function runScannerShadow(
     await sleep(250);
   }
 
-  checkSlots(Date.now());
-  for (const slot of slots.values())
-    journal("slot_open_at_end", { symbol: slot.symbol, mint: slot.mint, profile: slot.profile });
+  // Fim da rodada conforme política escolhida (dinheiro real: explícito).
+  // sell-all: vende tudo a mercado. hold: não vende, posição fica na carteira.
+  // continue: loop só sai com slots vazios; Parar manual vende tudo (segurança).
+  const openAtEnd = [...slots.values()];
+  const flatten = stopped || endPolicy === "sell-all";
+  if (flatten) checkSlots(Date.now(), stopped ? "parada_manual" : "fim_rodada_vender_tudo");
+  else checkSlots(Date.now());
+  for (const slot of openAtEnd)
+    journal("slot_open_at_end", { symbol: slot.symbol, mint: slot.mint, profile: slot.profile, flattened: flatten, endPolicy });
+  if (pendingLiveSells.size > 0) {
+    journal("aguardando_vendas_live", { pending: pendingLiveSells.size });
+    await Promise.allSettled([...pendingLiveSells]);
+  }
   summary.endedAt = new Date().toISOString();
   summary.api = {
     geckoRequests: geckoBudget.total,

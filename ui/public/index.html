@@ -24,10 +24,20 @@ table{border-collapse:collapse;width:100%}td,th{padding:.25rem .5rem;text-align:
 <h1>Scanner multi-token</h1>
 <p class="sub">Discovery + Executor · 3 slots · tempo real (2s)</p>
 <div class="badges">
-<button onclick="start('paper')">▶ Paper 30min</button>
-<button onclick="start('live-dry')">▶ Live-dry 30min</button>
-<button onclick="startLive()">▶ LIVE REAL 30min</button>
-<button onclick="stop()">■ Parar</button>
+<label>Tempo da rodada (min) * <input id="minutes" type="number" min="1" max="240" step="1" required placeholder="ex.: 30" style="width:6rem"></label>
+<label>Ao fim do tempo *
+<select id="endPolicy" required>
+<option value="">— escolha —</option>
+<option value="sell-all">Vender tudo a mercado</option>
+<option value="hold">Não vender (hold na carteira)</option>
+<option value="continue">Continuar até TP/SL/saída automática</option>
+</select></label>
+</div>
+<div class="badges">
+<button onclick="start('paper')">▶ Paper</button>
+<button onclick="start('live-dry')">▶ Live-dry</button>
+<button onclick="startLive()">▶ LIVE REAL</button>
+<button onclick="stop()">■ Parar (vende tudo)</button>
 </div><p id="ctl"></p>
 <div class="badges" id="badges"></div>
 <p id="meta"></p>
@@ -48,9 +58,13 @@ table{border-collapse:collapse;width:100%}td,th{padding:.25rem .5rem;text-align:
 <script>
 const $=id=>document.getElementById(id);
 async function post(u,b){const r=await fetch(u,{method:"POST",headers:{"content-type":"application/json","x-csrf-token":"1"},body:JSON.stringify(b||{})});const j=await r.json();$("ctl").textContent=j.ok?"OK: "+JSON.stringify(j):"Erro: "+j.error;tick();}
-const start=m=>post("/api/scanner/start",{mode:m});
+function cfg(){const minutes=Number($("minutes").value),endPolicy=$("endPolicy").value;
+if(!minutes||minutes<1||minutes>240){$("ctl").textContent="Erro: informe o tempo da rodada em minutos (1 a 240).";return null;}
+if(!endPolicy){$("ctl").textContent="Erro: escolha o que fazer ao fim do tempo.";return null;}
+return{minutes,endPolicy};}
+const start=m=>{const c=cfg();if(c)post("/api/scanner/start",{mode:m,...c});};
 const stop=()=>post("/api/scanner/stop");
-function startLive(){const c=prompt("LIVE REAL com dinheiro real. Digite LIVE para confirmar:");if(c==="LIVE")post("/api/scanner/start",{mode:"live",confirm:"LIVE"});}
+function startLive(){const c=cfg();if(!c)return;const x=prompt("LIVE REAL com dinheiro real. Digite LIVE para confirmar:");if(x==="LIVE")post("/api/scanner/start",{mode:"live",confirm:"LIVE",...c});}
 const fmt=(n,d=2)=>n==null?"—":Number(n).toLocaleString("pt-BR",{maximumFractionDigits:d});
 const cls=n=>n>=0?"pos":"neg";
 async function tick(){

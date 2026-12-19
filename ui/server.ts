@@ -56,7 +56,15 @@ app.get("/api/scanner/state", (_req, res) => {
 app.post("/api/scanner/start", (req, res) => {
   if (child) { res.status(409).json({ ok: false, error: "scanner já rodando" }); return; }
   const mode = String(req.body?.mode || "paper");
-  const durationMs = Math.min(3_600_000, Math.max(60_000, Number(req.body?.durationMs) || 1_800_000));
+  const minutes = Number(req.body?.minutes);
+  if (!Number.isFinite(minutes) || minutes < 1 || minutes > 240) {
+    res.status(400).json({ ok: false, error: "informe o tempo da rodada em minutos (1 a 240)" }); return;
+  }
+  const durationMs = Math.round(minutes * 60_000);
+  const endPolicy = String(req.body?.endPolicy || "");
+  if (!["sell-all", "hold", "continue"].includes(endPolicy)) {
+    res.status(400).json({ ok: false, error: "escolha o que fazer ao fim do tempo" }); return;
+  }
   if (!["paper", "live-dry", "live"].includes(mode)) {
     res.status(400).json({ ok: false, error: "mode inválido" }); return;
   }
@@ -69,7 +77,7 @@ app.post("/api/scanner/start", (req, res) => {
     }
   }
   const env = { ...process.env };
-  const args = ["src/scanner-shadow.ts", "--duration-ms", String(durationMs), "--watchlist", "12"];
+  const args = ["src/scanner-shadow.ts", "--duration-ms", String(durationMs), "--watchlist", "12", "--end-policy", endPolicy];
   if (mode === "paper") args.push("--paper");
   else {
     args.push("--live");
@@ -77,10 +85,14 @@ app.post("/api/scanner/start", (req, res) => {
     env.SCANNER_LIVE_CONFIRM = "1";
     env.LIVE_DRY_RUN = mode === "live-dry" ? "true" : "false";
   }
-  child = spawn("npx", ["tsx", ...args], { cwd: root, env, stdio: "inherit" });
+  // Node direto (sem npx): o SIGINT do Parar precisa chegar ao scanner
+  // p/ ele fechar os slots e vender posições live antes de sair.
+  child = spawn(process.execPath,
+    [join(root, "node_modules", "tsx", "dist", "cli.mjs"), ...args],
+    { cwd: root, env, stdio: "inherit" });
   childMode = mode;
   child.on("exit", () => { child = null; childMode = null; });
-  res.json({ ok: true, mode, durationMs });
+  res.json({ ok: true, mode, durationMs, endPolicy });
 });
 
 app.post("/api/scanner/stop", (_req, res) => {

@@ -56,6 +56,8 @@ const summary = await runScannerShadow({
     5,
     Math.max(0, Math.floor(num("SCAN_GECKO_DISCOVERY_PAGES", 2)))
   ),
+  endPolicy: (["sell-all", "hold", "continue"].includes(arg("--end-policy") ?? "")
+    ? arg("--end-policy") : "sell-all") as "sell-all" | "hold" | "continue",
   paper: process.argv.includes("--paper") || process.argv.includes("--live"),
   live: process.argv.includes("--live"),
   journalPath:
