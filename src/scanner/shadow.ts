@@ -726,10 +726,16 @@ export async function runScannerShadow(
       }
       return;
     }
+    // TP líquido de custos (Adriano): gatilho de preço precisa cobrir
+    // overhead real da compra (rent ATA/taxas) + custo estimado da venda,
+    // senão TP vira prejuízo (GEN 2026-12-19: +2,22% preço = -0,000254 SOL).
+    const buyOverheadSol = buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : 0.0016;
+    const dragPct = ((buyOverheadSol + risk.lotSol * 0.008) / risk.lotSol) * 100;
+    const tpPctNet = tpsl.tp + dragPct;
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       entryPriceUsd, entryLiquidityUsd: token.liquidityUsd,
-      openedAtMs: Date.now(), tpPct: tpsl.tp,
+      openedAtMs: Date.now(), tpPct: tpPctNet,
       slPct: tpsl.sl * risk.slMultiplier, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw, buyCostSol,
     });
     summary.slotsOpened++;
@@ -737,7 +743,7 @@ export async function runScannerShadow(
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       riskTier: risk.tier, riskScore: risk.score, riskFactors: risk.factors,
       lotSol: risk.lotSol, maxExposureMin: risk.maxExposureMin,
-      slPct: tpsl.sl * risk.slMultiplier, tpPct: tpsl.tp,
+      slPct: tpsl.sl * risk.slMultiplier, tpPct: tpPctNet, tpProfilePct: tpsl.tp, dragPct,
       slotsUsed: slots.size,
     });
     journal("would_enter", {
