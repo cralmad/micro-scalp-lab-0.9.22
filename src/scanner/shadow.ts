@@ -146,6 +146,7 @@ export async function runScannerShadow(
   /** Vendas live em voo: o processo só encerra depois de todas resolverem. */
   const pendingLiveSells = new Set<Promise<void>>();
   const sellingMints = new Set<string>();
+  const quarantinedMints = new Set<string>();
   const mintAuthCache = new Map<string, { mint: boolean | null; freeze: boolean | null }>();
   let discoveryPausedLogged = false;
 
@@ -255,7 +256,8 @@ export async function runScannerShadow(
           if (!slot.tokensRaw) {
             if (!slot.liveDryRun) {
               sellAbandoned = true;
-              journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, motivo: "tokens_raw_irresolvivel" });
+              quarantinedMints.add(slot.mint);
+        journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, motivo: "tokens_raw_irresolvivel" });
               console.error(`[shadow] ALARME ${slot.symbol} ${slot.mint} sem tokensRaw resolvível — vender manualmente`);
             }
             return;
@@ -284,7 +286,8 @@ export async function runScannerShadow(
             await sleep(attempt * 3_000);
           }
           sellAbandoned = true;
-          journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, tokensRaw: slot.tokensRaw });
+          quarantinedMints.add(slot.mint);
+        journal("live_sell_abandonada_ALARME", { symbol: slot.symbol, mint: slot.mint, tokensRaw: slot.tokensRaw });
           console.error(`[shadow] ALARME venda falhou 5x ${slot.symbol} ${slot.mint} — vender manualmente`);
         })().finally(() => sellingMints.delete(slot.mint));
         pendingLiveSells.add(sellPromise);
@@ -647,7 +650,7 @@ export async function runScannerShadow(
       : alternativeProfile(verdict.metrics)
         ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
-    if (pastDeadline || targetReached || sellingMints.has(token.mint)) return; // sem entradas novas / venda em voo
+    if (pastDeadline || targetReached || sellingMints.has(token.mint) || quarantinedMints.has(token.mint)) return; // sem entradas novas / venda em voo
     if (slots.has(token.mint)) return;
     if (slots.size >= MAX_SLOTS) {
       journal("signal_skipped_slots_full", { symbol: token.symbol, mint: token.mint });
@@ -686,7 +689,7 @@ export async function runScannerShadow(
           if (usdValue > 0) {
             const decimals = 6; // pump.fun padrão; outro decimal => divergência barra
             const priceUsd = usdValue / (out / 10 ** decimals);
-            swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: usdValue * 10, kind: "buy" } as any;
+            swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: Math.max(usdValue * 10, token.liquidityUsd), kind: "buy" } as any;
           }
         }
       } catch { /* sem fallback, gate fail-closed como antes */ }
@@ -811,7 +814,8 @@ export async function runScannerShadow(
           if (!raw) {
             if (!liveDryRun) {
               sellAbandoned = true;
-              journal("live_sell_abandonada_ALARME", { symbol: token.symbol, mint: token.mint, motivo: "tokens_raw_irresolvivel_entrada_descartada" });
+              quarantinedMints.add(token.mint);
+        journal("live_sell_abandonada_ALARME", { symbol: token.symbol, mint: token.mint, motivo: "tokens_raw_irresolvivel_entrada_descartada" });
               console.error(`[shadow] ALARME ${token.symbol} ${token.mint} sem tokensRaw resolvível — vender manualmente`);
             }
             return;
