@@ -764,7 +764,9 @@ export async function runScannerShadow(
     }
     summary.gatePass++;
     token.signals++;
-    token.cooldownUntilMs = Date.now() + SIGNAL_COOLDOWN_MS;
+    // Frenético vivo reentra rápido (padrão Adriano: repetição);
+    // demais perfis mantêm 90s.
+    token.cooldownUntilMs = Date.now() + (signalProfile === "frenetico" ? 30_000 : SIGNAL_COOLDOWN_MS);
     token.state = "COOLDOWN";
     summary.signals.push({
       symbol: token.symbol, mint: token.mint, pool: token.pool,
