@@ -395,6 +395,12 @@ export interface ExecutableQuote {
   otherAmountThreshold: string;
   priceImpactPct: number;
   routeLabel: string;
+  /** Pools da rota Jupiter; liquidez enriquecida pelo runtime quando conhecida. */
+  routePools?: Array<{
+    ammKey: string | null; label: string | null;
+    inputMint: string | null; outputMint: string | null;
+    percent: number | null; liquidityUsd?: number | null;
+  }>;
   fetchedAtMs: number;
 }
 

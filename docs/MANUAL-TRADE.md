@@ -62,12 +62,14 @@ CLI equivalente: `npm run manual -- --mode paper|live-dry|live`.
   acks, erros/retries, mudanças de pool/liquidez, drenagem, fechamento,
   forward pós-saída.
 - `snapshots.jsonl` — série temporal a cada poll (~5s) enquanto o slot
-  está aberto: preço do pool + fonte/frescura, liquidez/reserves,
-  volume/txns (m5/h1), features de candles 1/5/15min (tendência,
-  amplitude, lateralidade=efficiency3, posição no range, micro-dip,
-  buy pressure, volAccel), divergência decisão×último swap, quote de
-  venda executável, PnL não-realizado líquido, distâncias p/ lucro/SL/
-  recompra, tempo exposto. Pós-saída: forward em 1/5/15/60min
+  está aberto: preço do pool + fonte, idade do fetch e **idade do dado**
+  (`priceDataAgeMs`/`priceUnchangedMs`), liquidez/reserves, volume/txns
+  (m5/h1), features de candles 1/5/15min com idade do verdict, último
+  swap com idade recalculada, quote de venda executável reaproveitado do
+  ciclo de decisão (`reusedForSnapshot`, sem chamada extra à Jupiter),
+  PnL não-realizado líquido, distâncias p/ lucro/SL/1ª compra/recompra,
+  **divergência pool monitorado × preço executável**, alerta de rota e
+  degradação de dados, tempo exposto. Pós-saída: forward em 1/5/15/60min
   (`kind: forward_pos_saida`), mesmo com o slot liberado; processo parado
   antes marca `forward_incompleto` e a retomada coleta atrasado rotulado.
 
@@ -87,3 +89,57 @@ idempotente UI→executor, TTL 120s). Reiniciar retoma sem duplicar compra.
   features na decisão, contrafactual automático, risco/audit e labels
   (resultado, MFE/MAE, drawdown, forward 1/5/15/60min).
 - `resumos/<id>.md` — resumo legível por dossiê.
+
+## API Muse no manual (leitura + freio)
+
+Com `MUSE_API_TOKEN` forte (≥24 chars) no `.env`, a API Muse enxerga o
+manual além do automático (mesmo token/auth; token não compra, não vende,
+não adiciona oportunidade e não muda parâmetros):
+
+- `GET /api/muse/health` — inclui `process.kind` (`auto`/`manual`),
+  `manualRunning`, `manualStateAgeMs`, `manualMode`, `manualMuse`.
+- `GET /api/muse/manual/state` — `state.json` manual completo (slots,
+  parâmetros, posição/PnL, `commandAcks`) + frescor e processo.
+- `GET /api/muse/manual/dossiers` — lista de dossiês (id, mint, símbolo,
+  status, criado/atualizado/fechado, resultado), sem snapshots.
+- `GET /api/muse/manual/dossier?id=<id>&tail=100&snapTail=20` —
+  `dossier.json` + cauda de `events.jsonl` (teto 500) e de
+  `snapshots.jsonl` (teto 50). Id fora do diretório/`../` é recusado.
+- `POST /api/muse/command` com `pause_entries`/`resume_entries` vale
+  para o processo que estiver rodando (campo opcional
+  `target: "manual"|"auto"` força o destino). No manual, pausar bloqueia
+  novas oportunidades (exceto apenas-vender), a primeira compra e a
+  recompra automática — **não** bloqueia saídas por lucro/SL/drenagem,
+  os botões Vender agora/Recompra do dono nem trades externos.
+  `minutes` opcional agenda auto-resume. O ack aparece em
+  `commandAcks` do `manual/state`, o estado pausado em `state.muse` e
+  na UI (badge "Entradas manuais pausadas pela API Muse"), e o evento
+  vai para o dossiê de cada slot aberto. `veto_mint`/`stop_round`
+  seguem exclusivos do automático.
+
+## Divergência pool monitorado × rota de execução
+
+Correção pós-primeiro dossiê real (RUNES 2026-12-20: recuo 2,51% no pool
+monitorado, fill só 0,56% abaixo do anterior; venda com preço implícito
+~13% acima do pool):
+
+- Toda decisão/fill/snapshot registra `divergence` (preço do pool, preço
+  executável implícito do quote/fill, divergência %) e os pools da rota
+  com liquidez conhecida.
+- **Recompra automática** exige o recuo dentro do range também no preço
+  executável (quote de compra do valor da recompra, desde o último fill).
+  Recuo só no pool gera `recompra_recusada_divergencia`, não consome a
+  recompra e reavalia em 15s. Recompra manual do dono é isenta.
+- **Primeira compra com recuo**: preço executável acima do topo de
+  referência (recuo executável negativo) não compra neste ciclo
+  (`primeira_compra_recusada_divergencia`, tentativa não consumida).
+  Recuo 0/imediata não é recusado por divergência.
+- **Alerta de rota** (`alerta_rota_execucao`, campo no slot/UI): impacto
+  >1% ou pool da rota com liquidez conhecida <10% da liquidez do pool
+  monitorado. Alerta e registro apenas — nunca bloqueia a ordem manual.
+- `risco_e_contrafactual` só é gravado quando campo material muda
+  (`changedFields` no evento); reavaliação idêntica não duplica.
+- Candles insuficientes/falha durante a exposição gera
+  `degradacao_dados_candles` e campo `dataDegradation` no state/UI, sem
+  derrubar posição nem os gatilhos de quote; recuperação gera
+  `dados_candles_recuperados`.

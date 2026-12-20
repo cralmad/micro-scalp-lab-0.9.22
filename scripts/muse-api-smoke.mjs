@@ -5,13 +5,34 @@
  * Sobe a UI em porta de teste com SCANNER_DATA_DIR temporário e state falso.
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const dataDir = mkdtempSync(join(tmpdir(), "muse-api-smoke-"));
+const manualDir = mkdtempSync(join(tmpdir(), "muse-api-manual-smoke-"));
+const DOSSIER_ID = "2026-12-20T19-00-00-000Z-AAAAAAAA";
+function writeManualState(running = true) {
+  writeFileSync(join(manualDir, "state.json"), JSON.stringify({
+    updatedAt: new Date().toISOString(), running, kind: "manual", mode: "live-dry",
+    slots: [{ id: DOSSIER_ID, symbol: "TA", mint: "A".repeat(40), status: "em_posicao" }],
+    muse: { entriesPaused: false, pauseReason: null },
+    commandAcks: [], transactions: [], events: [],
+  }));
+}
+writeManualState();
+mkdirSync(join(manualDir, DOSSIER_ID), { recursive: true });
+writeFileSync(join(manualDir, DOSSIER_ID, "dossier.json"), JSON.stringify({
+  id: DOSSIER_ID, mint: "A".repeat(40), symbol: "TA", mode: "live-dry",
+  status: "em_posicao", createdAt: "2026-12-20T19:00:00.000Z",
+  updatedAt: new Date().toISOString(), closedAt: null, result: null,
+}));
+writeFileSync(join(manualDir, DOSSIER_ID, "events.jsonl"),
+  '{"seq":1,"type":"oportunidade_criada"}\n{"seq":2,"type":"fill_compra"}\n');
+writeFileSync(join(manualDir, DOSSIER_ID, "snapshots.jsonl"),
+  '{"seq":1,"kind":"poll","priceUsd":1}\n');
 const MUSE_TOKEN = "smoke-muse-token-0123456789abcdef";
 const UI_TOKEN = "smoke-ui-token-0123456789abcdef";
 let failures = 0;
@@ -44,7 +65,7 @@ function startUi(port, env) {
   const child = spawn(process.execPath,
     [join(root, "node_modules", "tsx", "dist", "cli.mjs"), "ui/server.ts"],
     { cwd: root, env: { ...process.env, UI_HOST: "127.0.0.1", UI_PORT: String(port),
-        SCANNER_DATA_DIR: dataDir, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+        SCANNER_DATA_DIR: dataDir, MANUAL_DATA_DIR: manualDir, ...env }, stdio: ["ignore", "pipe", "pipe"] });
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("UI não subiu")), 15_000);
     child.stdout.on("data", (d) => {
@@ -82,6 +103,24 @@ try {
 
   const events = await req(18787, "/api/muse/events?sinceSeq=1", { token: MUSE_TOKEN });
   check("events sinceSeq filtra", events.body.events.length === 1 && events.body.lastSeq === 2);
+
+  check("health traz kind/manualRunning", health.body.manualRunning === true && "kind" in health.body.process);
+  check("manual/state sem token = 401", (await req(18787, "/api/muse/manual/state")).status === 401);
+  const mState = await req(18787, "/api/muse/manual/state", { token: MUSE_TOKEN });
+  check("manual/state traz slot + frescor", mState.body.state?.slots?.[0]?.symbol === "TA" && mState.body.manualRunning === true && mState.body.manualStateAgeMs < 15000);
+  const dossiers = await req(18787, "/api/muse/manual/dossiers", { token: MUSE_TOKEN });
+  check("manual/dossiers lista resumo", dossiers.body.dossiers?.length === 1 && dossiers.body.dossiers[0].id === DOSSIER_ID && dossiers.body.dossiers[0].status === "em_posicao");
+  const dossier = await req(18787, `/api/muse/manual/dossier?id=${DOSSIER_ID}&tail=1`, { token: MUSE_TOKEN });
+  check("manual/dossier detalhe+cauda", dossier.body.dossier?.id === DOSSIER_ID && dossier.body.events.length === 1 && dossier.body.events[0].type === "fill_compra" && dossier.body.snapshots.length === 1);
+  const traversal = await req(18787, "/api/muse/manual/dossier?id=" + encodeURIComponent("../../etc"), { token: MUSE_TOKEN });
+  check("manual/dossier traversal recusado", traversal.status === 404);
+  const missing = await req(18787, "/api/muse/manual/dossier?id=nao-existe", { token: MUSE_TOKEN });
+  check("manual/dossier inexistente = 404", missing.status === 404);
+  const mPause = await req(18787, "/api/muse/command", { token: MUSE_TOKEN, method: "POST",
+    body: { command: "pause_entries", target: "manual", minutes: 15, reason: "smoke manual" } });
+  check("pause target manual enfileirado", mPause.status === 200 && mPause.body.target === "manual");
+  const mQueue = JSON.parse(readFileSync(join(manualDir, "commands.json"), "utf8"));
+  check("fila manual recebe muse_pause_entries", mQueue.commands.at(-1).command === "muse_pause_entries" && mQueue.commands.at(-1).minutes === 15);
 
   const journal = await req(18787, "/api/muse/journal?tail=1", { token: MUSE_TOKEN });
   check("journal tail", journal.body.rows.length === 1 && journal.body.rows[0].event === "slot_occupied");
@@ -127,8 +166,18 @@ try {
   check("stream entrega evento novo", buf.includes("live_sell"));
   ctrl.abort();
 
-  // Sem rodada viva, comando é recusado (não freia rodada futura).
+  // Só manual vivo: pause sem target freia o manual; veto é do automático.
   writeState(false);
+  writeManualState(true);
+  const autoPause = await req(18787, "/api/muse/command", { token: MUSE_TOKEN, method: "POST",
+    body: { command: "resume_entries", reason: "smoke" } });
+  check("resume sem target vai p/ manual vivo", autoPause.status === 200 && autoPause.body.target === "manual");
+  const vetoManual = await req(18787, "/api/muse/command", { token: MUSE_TOKEN, method: "POST",
+    body: { command: "veto_mint", mint: "11111111111111111111111111111111" } });
+  check("veto com só manual vivo = 409", vetoManual.status === 409);
+
+  // Sem rodada viva, comando é recusado (não freia rodada futura).
+  writeManualState(false);
   const orphan = await req(18787, "/api/muse/command", { token: MUSE_TOKEN, method: "POST",
     body: { command: "pause_entries" } });
   check("comando sem rodada viva = 409", orphan.status === 409);

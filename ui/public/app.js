@@ -163,6 +163,7 @@ window.__manualSlots=slots;
 $("badges").innerHTML=(running
 ?`<span class="badge2 paper">● MANUAL RODANDO</span><span class="badge2 ${man.mode==="live"?"live":"paper"}">${esc(String(man.mode).toUpperCase())}${man.mode==="live-dry"?" (não envia)":man.mode==="live"?" REAL":""}</span><span class="badge2">Slots ${slots.length}/3</span>`
 :`<span class="badge2 off">○ MANUAL PARADO</span>`+(man?`<span class="badge2">Último modo: ${esc(man.mode)}</span>`:""))+
+(man?.muse?.entriesPaused?`<span class="badge2 live">⏸ Entradas manuais pausadas pela API Muse${man.muse.pauseReason?" — "+esc(man.muse.pauseReason):""} (saídas livres)</span>`:"")+
 (man?`<span class="badge2">${esc(man.externalNote||"")}</span>`:"");
 $("meta").textContent=man?`Atualizado ${new Date(man.updatedAt).toLocaleTimeString("pt-BR")} · dossiês em data-manual/ · forwards pendentes ${man.forwardsPending??0}`:"Nenhum processo manual registrado ainda. Inicie Paper/Live-dry/LIVE manual e adicione a oportunidade.";
 $("manualNote").textContent=running?"Processo manual rodando: o formulário continua utilizável p/ adicionar até 3 slots."
@@ -184,6 +185,9 @@ ${p.rebuySol?`Recompra automática ${fmt(p.rebuySol,3)} SOL ×${esc(x.rebuyAutoR
 Risco: organic ${fmt(risk.organicScore,0)} · top holders ${fmt(risk.topHoldersPct,0)}% · dev ${fmt(risk.devBalancePct,0)}%${risk.isSus?" · isSus":""} · tier ${esc(risk.tier||"—")}<br>
 Automático faria: ${x.counterfactual?(x.counterfactual.wouldEnterAuto?"ENTRARIA":"não entraria")+" ("+esc(x.counterfactual.profile||"sem perfil")+(x.counterfactual.trapVeto?", veto "+esc(x.counterfactual.trapVeto):"")+")":"—"}<br>
 Externos: ${esc(x.externalBuys??0)} compra(s) · ${esc(x.externalSells??0)} venda(s) · dossiê <span class="mono">${esc(x.dossierId)}</span><br>
+${x.divergence?.divergencePct!=null?`Divergência pool×executável ${fmt(x.divergence.divergencePct)}% (pool $${fmt(x.divergence.poolPriceUsd,8)} · executável $${fmt(x.divergence.executablePriceUsd,8)}) · idade do preço ${fmt((x.priceDataAgeMs??0)/1000,0)}s<br>`:""}
+${x.routeAlert?.alert?`<span class="neg">⚠ Alerta de rota: ${esc((x.routeAlert.reasons||[]).join(", "))} — não bloqueia sua ordem, confira antes de recomprar.</span><br>`:""}
+${x.dataDegradation?.candlesDegraded?`<span class="neg">⚠ Dados degradados: ${esc(x.dataDegradation.cause||"candles insuficientes")} — features cegas, gatilhos de quote ativos.</span><br>`:""}
 <span class="mono">${esc(x.mint)}</span>
 ${x.lastError?`<br><span class="neg">${esc(x.lastError)}</span>`:""}
 <div class="badges">

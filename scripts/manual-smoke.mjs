@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import {
   validateManualParams, checkExit, firstBuyDipReached, rebuySignal,
   applyBuy, applySell, emptyPosition, absoluteRiskFlags,
+  divergencePct, executableRebuyCheck, firstBuyExecutableCheck, routeAlert,
 } from "../src/manual/manual-core.ts";
 import { runManual } from "../src/manual/runtime.ts";
 
@@ -40,16 +41,30 @@ const partial = applySell(pos, { tokensRaw: 50n, netSol: 0.06 });
 assert.ok(Math.abs(partial.realizedPnlSol - 0.01) < 1e-9, "venda parcial realiza proporcional");
 assert.ok(Math.abs(partial.position.costBasisSol - 0.05) < 1e-9, "base reduz proporcional");
 assert.deepEqual(absoluteRiskFlags({ freezeAuthorityActive: true, mintAuthorityActive: false, jupiterSus: false, topHoldersPct: 70 }).length, 2);
+// divergência pool x executável + caso RUNES (pool -2,51% / fill -0,56%)
+assert.ok(Math.abs(divergencePct(0.000182, 0.000206) - 13.19) < 0.1, "divergência venda RUNES ~13%");
+const runes = executableRebuyCheck({ executablePriceUsd: 0.0001870 * (1 - 0.0056), lastBuyPriceUsd: 0.0001870, dipMinPct: 2, dipMaxPct: 5 });
+assert.equal(runes.ok, false, "RUNES: recuo executável 0,56% não recompra");
+assert.equal(runes.reason, "recuo_executavel_abaixo_do_range");
+assert.equal(executableRebuyCheck({ executablePriceUsd: 0.97, lastBuyPriceUsd: 1, dipMinPct: 2, dipMaxPct: 5 }).ok, true);
+assert.equal(firstBuyExecutableCheck({ executablePriceUsd: 1.01, peakPriceUsd: 1, dipPct: 2 }).ok, false, "1ª compra acima do topo executável recusada");
+assert.equal(firstBuyExecutableCheck({ executablePriceUsd: 1.01, peakPriceUsd: 1, dipPct: 0 }).ok, true, "imediata não recusa");
+const ra = routeAlert({ priceImpactPct: 1.51, monitoredLiquidityUsd: 37_336,
+  routePools: [{ ammKey: "poolPequeno", label: "Meteora", inputMint: null, outputMint: null, percent: 100, liquidityUsd: 257 }] });
+assert.equal(ra.alert, true, "alerta impacto+rota pequena");
+assert.equal(ra.reasons.length, 2);
 
 // ---------------------------------------------------------- fakes
 const dataDir = mkdtempSync(join(tmpdir(), "manual-smoke-"));
 const SOL_PX = 100, DEC = 6;
-const prices = new Map();       // mint -> priceUsd
+const prices = new Map();       // mint -> priceUsd (pool monitorado)
+const execPrices = new Map();   // mint -> priceUsd executável (quote); default = pool
 const walletRaw = new Map();    // mint -> bigint
 const sigs = [];                // newest first {signature, blockTimeMs, err}
 const sigDeltas = new Map();    // signature -> {tokenDeltaRaw, solDeltaSol}
 let reconstruct = null;
 const priceOf = (mint) => prices.get(mint) ?? 1;
+const execPriceOf = (mint) => execPrices.get(mint) ?? priceOf(mint);
 const candidate = (mint) => ({
   pool: "pool-" + mint.slice(0, 4), dexId: "raydium", source: "dex",
   baseMint: mint, quoteMint: "So11111111111111111111111111111111111111112",
@@ -65,7 +80,7 @@ const deps = {
     flow: candidate(mint).flow, symbol: "T" + mint[0], quoteSymbol: "SOL",
     source: "dex", fetchedAtMs: Date.now(),
   }),
-  fetchCandles: async () => Array.from({ length: 15 }, (_, i) => {
+  fetchCandles: async (pool) => pool.includes("JJJJ") ? [] : Array.from({ length: 15 }, (_, i) => {
     const c = 1 + i * 0.001;
     return { ts: Math.floor(Date.now() / 1000) - (15 - i) * 60, open: c, high: c * 1.01, low: c * 0.99, close: c, volumeUsd: 3000 };
   }),
@@ -81,12 +96,18 @@ const deps = {
   }),
   fetchSolPriceUsd: async () => SOL_PX,
   quoteBuy: async (mint, sol) => {
-    const tokens = Math.floor((sol * SOL_PX / priceOf(mint)) * 10 ** DEC);
-    return { ok: true, inAmount: String(sol * 1e9), outAmount: String(tokens), otherAmountThreshold: String(Math.floor(tokens * 0.99)), priceImpactPct: 0.1, routeLabel: "FakeAMM", fetchedAtMs: Date.now() };
+    const tokens = Math.floor((sol * SOL_PX / execPriceOf(mint)) * 10 ** DEC);
+    const isF = mint === "F".repeat(40);
+    return { ok: true, inAmount: String(sol * 1e9), outAmount: String(tokens), otherAmountThreshold: String(Math.floor(tokens * 0.99)),
+      priceImpactPct: isF ? 1.51 : 0.1, routeLabel: "FakeAMM",
+      routePools: [{ ammKey: isF ? "poolPequeno" : "pool-" + mint.slice(0, 4), label: "FakeAMM", inputMint: null, outputMint: mint, percent: 100, liquidityUsd: isF ? 257 : 50_000 }],
+      fetchedAtMs: Date.now() };
   },
   quoteSell: async (mint, tokensRaw) => {
-    const gross = Number(tokensRaw) / 10 ** DEC * priceOf(mint) / SOL_PX;
-    return { ok: true, inAmount: tokensRaw.toString(), outAmount: String(Math.floor(gross * 1e9)), otherAmountThreshold: String(Math.floor(gross * 1e9)), priceImpactPct: 0.1, routeLabel: "FakeAMM", fetchedAtMs: Date.now() };
+    const gross = Number(tokensRaw) / 10 ** DEC * execPriceOf(mint) / SOL_PX;
+    return { ok: true, inAmount: tokensRaw.toString(), outAmount: String(Math.floor(gross * 1e9)), otherAmountThreshold: String(Math.floor(gross * 1e9)), priceImpactPct: 0.1, routeLabel: "FakeAMM",
+      routePools: [{ ammKey: "pool-" + mint.slice(0, 4), label: "FakeAMM", inputMint: mint, outputMint: null, percent: 100, liquidityUsd: 50_000 }],
+      fetchedAtMs: Date.now() };
   },
   walletBalanceRaw: async (_owner, mint) => walletRaw.get(mint) ?? 0n,
   walletAtaExists: async (_owner, mint) => (walletRaw.get(mint) ?? 0n) > 0n,
@@ -132,8 +153,8 @@ const dossierDirs = () => readdirSync(dataDir).filter((n) => existsSync(join(dat
 const readDossier = (id) => JSON.parse(readFileSync(join(dataDir, id, "dossier.json"), "utf8"));
 const readEvents = (id) => readFileSync(join(dataDir, id, "events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 
-const A = M("A"), B = M("B"), C = M("C"), D = M("D"), E = M("E");
-prices.set(A, 1); prices.set(B, 1); prices.set(C, 1); prices.set(D, 1); prices.set(E, 1);
+const A = M("A"), B = M("B"), C = M("C"), D = M("D"), E = M("E"), G = M("G"), H = M("H");
+prices.set(A, 1); prices.set(B, 1); prices.set(C, 1); prices.set(D, 1); prices.set(E, 1); prices.set(G, 1); prices.set(H, 1);
 
 let runtime = runManual({ dataDir, mode: "paper", deps, pollMs: 50, candleMs: 600_000, retrySleepMs: 10, watchWallet: M("W") });
 await waitFor("boot", () => readState().running);
@@ -233,6 +254,89 @@ const idE = slotOf(E).id;
 prices.set(E, 0.9);
 await waitFor("E stop loss", () => !slotOf(E));
 assert.equal(readDossier(idE).result.exitReason, "stop_loss");
+
+// freio API Muse: pausa add/1ª compra/recompra automática; saídas e
+// botões do dono seguem livres; resume libera.
+send({ id: "addH", command: "add_opportunity", params: {
+  mint: H, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 10,
+  rebuySol: 0.05, rebuyCount: 1, rebuyDipMinPct: 2, rebuyDipMaxPct: 5, stopLossPct: 50 } });
+await waitFor("slot H aguardando recuo", () => slotOf(H)?.status === "aguardando_recuo_primeira_compra");
+const idH = slotOf(H).id;
+send({ id: "musePause1", command: "muse_pause_entries", reason: "smoke" });
+await waitFor("pause ack", () => ackOf("musePause1")?.status === "ok");
+assert.equal(readState().muse.entriesPaused, true, "state mostra entradas pausadas");
+send({ id: "addGpaused", command: "add_opportunity", params: {
+  mint: G, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0, stopLossPct: 50 } });
+await waitFor("add recusado pausado", () => ackOf("addGpaused")?.status === "erro");
+assert.ok(!slotOf(G), "add_opportunity bloqueado pelo freio");
+prices.set(H, 0.89);
+await sleep(1300);
+assert.equal(slotOf(H).position.buys, 0, "1ª compra bloqueada pelo freio mesmo no recuo");
+assert.ok(readEvents(idH).some((e) => e.type === "entrada_pausada_api_muse"), "bloqueio registrado no dossiê");
+send({ id: "museResume1", command: "muse_resume_entries" });
+await waitFor("resume ack + 1ª compra H", () => ackOf("museResume1")?.status === "ok" && slotOf(H)?.position.buys === 1);
+assert.equal(readState().muse.entriesPaused, false);
+send({ id: "musePause2", command: "muse_pause_entries", minutes: 30, reason: "smoke2" });
+await waitFor("pause2 ack", () => ackOf("musePause2")?.status === "ok");
+prices.set(H, 0.89 * 0.97); // dentro do range da recompra automática
+await sleep(1300);
+assert.equal(slotOf(H).position.buys, 1, "recompra automática bloqueada pelo freio");
+assert.equal(slotOf(H).rebuyAutoRemaining, 1, "recompra automática não consumida");
+send({ id: "rebuyHmanual", command: "rebuy_manual", slotId: idH, rebuySol: 0.02 });
+await waitFor("recompra manual livre pausado", () => ackOf("rebuyHmanual")?.status === "ok" && slotOf(H)?.position.buys === 2);
+send({ id: "sellH", command: "sell_now", slotId: idH });
+await waitFor("venda livre pausado", () => ackOf("sellH")?.status === "ok" && !slotOf(H));
+send({ id: "museResume2", command: "muse_resume_entries" });
+await waitFor("resume2 ack", () => ackOf("museResume2")?.status === "ok");
+send({ id: "addG", command: "add_opportunity", params: {
+  mint: G, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0, stopLossPct: 50 } });
+await waitFor("G compra após resume", () => slotOf(G)?.position.buys === 1);
+send({ id: "sellG", command: "sell_now", slotId: slotOf(G).id });
+await waitFor("G vendido", () => ackOf("sellG")?.status === "ok" && !slotOf(G));
+
+
+// ---- divergência pool x executável (caso RUNES) + alerta de rota
+const F = M("F"), I = M("J");
+prices.set(F, 1); execPrices.set(F, 1); prices.set(I, 1);
+send({ id: "addF", command: "add_opportunity", params: {
+  mint: F, firstBuySol: 0.1, minProfitPct: 50, firstBuyDipPct: 0,
+  rebuySol: 0.05, rebuyCount: 1, rebuyDipMinPct: 2, rebuyDipMaxPct: 5, stopLossPct: 50 } });
+await waitFor("F 1ª compra", () => slotOf(F)?.position.buys === 1);
+const idF = slotOf(F).id;
+assert.ok(readEvents(idF).some((e) => e.type === "alerta_rota_execucao"), "alerta de rota/impacto no dossiê");
+assert.equal(slotOf(F).routeAlert?.alert, true, "alerta de rota no state/UI");
+assert.equal(readEvents(idF).filter((e) => e.type === "risco_e_contrafactual").length, 1,
+  "risco_e_contrafactual sem duplicação");
+// pool recua 2,51% (dentro do range), executável só 0,56%: NÃO recompra
+prices.set(F, 0.9749); execPrices.set(F, 0.9944);
+await waitFor("recompra recusada por divergência",
+  () => readEvents(idF).some((e) => e.type === "recompra_recusada_divergencia"));
+await sleep(600);
+assert.equal(slotOf(F).position.buys, 1, "RUNES: sem recompra sem recuo executável");
+assert.equal(slotOf(F).rebuyAutoRemaining, 1, "recompra não consumida na recusa");
+const snapF = readFileSync(join(dataDir, idF, "snapshots.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const lastSnapF = snapF[snapF.length - 1];
+assert.ok(lastSnapF.divergence && "divergencePct" in lastSnapF.divergence, "snapshot com divergência");
+assert.ok("priceDataAgeMs" in lastSnapF && "priceUnchangedMs" in lastSnapF, "snapshot com idade do dado");
+assert.ok(lastSnapF.pnlUnrealized && lastSnapF.distances?.toRebuy, "snapshot com PnL e distância recompra");
+assert.equal(lastSnapF.quoteSell?.reusedForSnapshot, true, "quote do snapshot reaproveitado do ciclo");
+// executável recua de verdade (-3% do fill): recompra dispara
+prices.set(F, 0.97); execPrices.set(F, 0.97);
+await waitFor("recompra com recuo executável", () => slotOf(F)?.position.buys === 2, 20000);
+send({ id: "sellF", command: "sell_now", slotId: idF });
+await waitFor("F vendido", () => ackOf("sellF")?.status === "ok" && !slotOf(F));
+assert.ok(readEvents(idF).some((e) => e.type === "fill_venda" && e.divergence), "fill venda com divergência");
+
+// ---- degradação de candles destacada, sem derrubar posição/saída
+send({ id: "addI", command: "add_opportunity", params: {
+  mint: I, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0, stopLossPct: 50 } });
+await waitFor("I em posição", () => slotOf(I)?.position.buys === 1);
+const idI = slotOf(I).id;
+await waitFor("degradação de candles", () =>
+  readEvents(idI).some((e) => e.type === "degradacao_dados_candles") &&
+  slotOf(I)?.dataDegradation?.candlesDegraded === true);
+send({ id: "sellI", command: "sell_now", slotId: idI });
+await waitFor("I vendido mesmo degradado", () => ackOf("sellI")?.status === "ok" && !slotOf(I));
 
 writeFileSync(join(dataDir, "stop-request.json"), "{}");
 await runtime;

@@ -90,8 +90,9 @@ app.use(express.json({ limit: "16kb" }));
 // antes da auth da UI p/ o token Muse nunca valer como UI_TOKEN (start live).
 const museApi = createMuseApi({
   dataDir: DATA_DIR,
+  manualDataDir: MANUAL_DATA_DIR,
   token: MUSE_API_TOKEN,
-  processInfo: () => ({ running: !!child, mode: childMode }),
+  processInfo: () => ({ running: !!child, mode: childMode, kind: childKind }),
 });
 app.use(museApi.middleware);
 app.use(express.static(join(__dirname, "public")));

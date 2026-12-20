@@ -31,6 +31,12 @@ export interface JupiterQuoteFull {
   /** Percentual (2 = 2%), convertido da fração Jupiter. */
   priceImpactPct: number;
   routeLabel: string;
+  /** Pools da rota (ammKey/label/mints); liquidez é enriquecida pelo caller. */
+  routePools: Array<{
+    ammKey: string | null; label: string | null;
+    inputMint: string | null; outputMint: string | null;
+    percent: number | null;
+  }>;
 }
 
 export interface JupiterBuiltSwap {
@@ -53,6 +59,17 @@ function routeLabelFrom(body: {
   routePlan?: Array<{ swapInfo?: { label?: string } }>;
 }): string {
   return body.routePlan?.map((r) => r.swapInfo?.label ?? "?").join(">") ?? "";
+}
+
+function routePoolsFrom(body: Record<string, unknown>) {
+  const plan = Array.isArray(body.routePlan) ? body.routePlan : [];
+  return plan.map((r: any) => ({
+    ammKey: r?.swapInfo?.ammKey ?? null,
+    label: r?.swapInfo?.label ?? null,
+    inputMint: r?.swapInfo?.inputMint ?? null,
+    outputMint: r?.swapInfo?.outputMint ?? null,
+    percent: Number.isFinite(Number(r?.percent)) ? Number(r.percent) : null,
+  }));
 }
 
 /** GET /swap/v1/quote — retorna o JSON completo para alimentar /swap. */
@@ -86,7 +103,7 @@ export async function fetchJupiterQuoteFull(opts: {
         outAmount: "0",
         otherAmountThreshold: "0",
         priceImpactPct: 0,
-        routeLabel: "",
+        routeLabel: "", routePools: [],
       };
     }
     params.set("amount", amt.toString());
@@ -103,7 +120,7 @@ export async function fetchJupiterQuoteFull(opts: {
       outAmount: "0",
       otherAmountThreshold: "0",
       priceImpactPct: 0,
-      routeLabel: "",
+      routeLabel: "", routePools: [],
     };
   }
   const expected = {
@@ -125,7 +142,7 @@ export async function fetchJupiterQuoteFull(opts: {
         outAmount: "0",
         otherAmountThreshold: "0",
         priceImpactPct: 0,
-        routeLabel: "",
+        routeLabel: "", routePools: [],
       };
     }
     const body = (await res.json()) as Record<string, unknown>;
@@ -138,7 +155,7 @@ export async function fetchJupiterQuoteFull(opts: {
         outAmount: "0",
         otherAmountThreshold: "0",
         priceImpactPct: 0,
-        routeLabel: "",
+        routeLabel: "", routePools: [],
       };
     }
     return {
@@ -151,6 +168,7 @@ export async function fetchJupiterQuoteFull(opts: {
       outputMint: parsed.outputMint,
       priceImpactPct: parsed.priceImpactPct,
       routeLabel: parsed.routeLabel,
+      routePools: routePoolsFrom(body),
     };
   } catch (err) {
     return {
@@ -160,7 +178,7 @@ export async function fetchJupiterQuoteFull(opts: {
       outAmount: "0",
       otherAmountThreshold: "0",
       priceImpactPct: 0,
-      routeLabel: "",
+      routeLabel: "", routePools: [],
     };
   }
 }

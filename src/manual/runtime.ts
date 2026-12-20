@@ -10,10 +10,14 @@ import {
 import { join } from "node:path";
 import {
   MANUAL_COMMAND_TTL_MS, MANUAL_MAX_SLOTS, absoluteRiskFlags, applyBuy,
-  applySell, applyTransferOut, checkExit, emptyPosition, excursionStats,
-  firstBuyDipReached, parseManualCommandQueue, rebuySignal,
+  applySell, applyTransferOut, changedMaterialFields, checkExit,
+  divergencePct, emptyPosition, excursionStats, executableBuyPriceUsd,
+  executableRebuyCheck, executableSellPriceUsd, firstBuyDipReached,
+  firstBuyExecutableCheck, parseManualCommandQueue, rebuySignal,
+  riskMaterialSnapshot, routeAlert,
   validateManualParams, validateManualRebuySol,
   type ManualCommand, type ManualParams, type PositionAccounting,
+  type RouteAlert, type RoutePoolInfo,
 } from "./manual-core.js";
 import { Dossier, dossierId, listDossiers, type DossierStatus } from "./dossier.js";
 import * as market from "./market.js";
@@ -46,6 +50,7 @@ export interface SwapResult {
   costIncludesFeesAndRent?: boolean;
   feeLamports?: number;
   routeLabel?: string;
+  routePools?: RoutePoolInfo[];
   priceImpactPct?: number;
   ataExistedBefore?: boolean;
   balBeforeRaw?: string;
@@ -89,7 +94,7 @@ async function defaultExecuteSwap(
       return {
         ok: true, dryRun: true, tokensRaw: q.outAmount,
         costSol: opts.sol! + FEE_EST_SOL + rent,
-        costIncludesFeesAndRent: true, routeLabel: q.routeLabel,
+        costIncludesFeesAndRent: true, routeLabel: q.routeLabel, routePools: q.routePools as RoutePoolInfo[] | undefined,
         priceImpactPct: q.priceImpactPct,
         ataExistedBefore: opts.ataExistedBefore ?? undefined,
       };
@@ -99,7 +104,7 @@ async function defaultExecuteSwap(
     return {
       ok: true, dryRun: true, tokensRaw: opts.tokensRaw!.toString(),
       costSol: Number(q.outAmount) / 1e9 - FEE_EST_SOL,
-      routeLabel: q.routeLabel, priceImpactPct: q.priceImpactPct,
+      routeLabel: q.routeLabel, routePools: q.routePools as RoutePoolInfo[] | undefined, priceImpactPct: q.priceImpactPct,
     };
   }
   // live-dry / live real: mesmo executor do automático. Decimals são
@@ -191,6 +196,18 @@ interface Slot {
   deadPolls: number; lastError: string | null; lastQuoteFailEventAtMs?: number;
   pendingIntent: { kind: string; sol?: number; startedAtMs: number; walletBalBeforeRaw?: string | null } | null;
   basisSource: string | null;
+  /** Liquidez conhecida por pool (candidatos) p/ alerta de rota. */
+  poolLiquidityByPool?: Record<string, number>;
+  /** Última mudança do preço do pool (idade do dado, não do fetch). */
+  priceChangedAtMs?: number;
+  lastRouteAlert?: RouteAlert | null;
+  lastDivergence?: Record<string, unknown> | null;
+  dataDegradation?: {
+    candlesDegraded: boolean; sinceMs: number | null;
+    cause: string | null; candles: number | null;
+  } | null;
+  lastRiskMaterial?: Record<string, unknown> | null;
+  riskRefreshInFlight?: boolean;
 }
 
 interface CommandAck {
@@ -277,6 +294,12 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
   const recentEvents: Record<string, unknown>[] = [];
   let otherModeSlots: Slot[] = [];
   let stopped = false;
+  /** Freio da API Muse: pausa entradas novas sem bloquear saídas/botões. */
+  let musePause: { paused: boolean; sinceMs: number | null; untilMs: number | null; reason: string | null } =
+    { paused: false, sinceMs: null, untilMs: null, reason: null };
+  const pauseBlockNoted = new Set<string>();
+  const entriesPaused = () =>
+    musePause.paused && (musePause.untilMs == null || Date.now() < musePause.untilMs);
   let swapMutex: Promise<unknown> = Promise.resolve();
 
   const statePath = join(dataDir, "state.json");
@@ -298,7 +321,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     const payload = {
       version: 1, updatedAt: new Date().toISOString(),
       slots: [...slots.values(), ...otherModeSlots].map(serializeSlot),
-      forwards, processedCommandIds: [...processedCommandIds].slice(-500),
+      forwards, musePause, processedCommandIds: [...processedCommandIds].slice(-500),
       lastCommandSeq, transactions: transactions.slice(-200),
     };
     const tmp = persistPath + ".tmp";
@@ -328,6 +351,12 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         id: s.id, mint: s.mint, symbol: s.symbol, mode: s.mode, status: s.status,
       })),
       forwardsPending: forwards.length,
+      muse: {
+        entriesPaused: entriesPaused(),
+        pausedSinceMs: musePause.sinceMs,
+        pausedUntilMs: musePause.untilMs,
+        pauseReason: musePause.reason,
+      },
       summary: {
         slotsOpen: slots.size,
         dossiersDir: dataDir,
@@ -382,6 +411,10 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       counterfactual: s.counterfactual,
       externalBuys: s.externalBuys, externalSells: s.externalSells,
       lastError: s.lastError,
+      divergence: s.lastDivergence,
+      routeAlert: s.lastRouteAlert,
+      dataDegradation: s.dataDegradation,
+      priceDataAgeMs: s.priceChangedAtMs ? now - s.priceChangedAtMs : null,
     };
   }
 
@@ -391,6 +424,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     try {
       const j = JSON.parse(readFileSync(persistPath, "utf8"));
       forwards = Array.isArray(j.forwards) ? j.forwards : [];
+      if (j.musePause && typeof j.musePause === "object") musePause = j.musePause;
       processedCommandIds = new Set(j.processedCommandIds ?? []);
       lastCommandSeq = Number(j.lastCommandSeq) || 0;
       if (Array.isArray(j.transactions)) transactions.push(...j.transactions);
@@ -512,11 +546,55 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     return gross - FEE_EST_SOL + rentRecovery;
   }
 
+  /** Enriquece pools da rota com liquidez conhecida dos candidatos. */
+  function enrichRoutePools(s: Slot, q: ExecutableQuote | null | undefined): RoutePoolInfo[] {
+    return (q?.routePools ?? []).map((p) => ({
+      ammKey: p.ammKey ?? null, label: p.label ?? null,
+      inputMint: p.inputMint ?? null, outputMint: p.outputMint ?? null,
+      percent: p.percent ?? null,
+      liquidityUsd: p.liquidityUsd ??
+        (p.ammKey ? s.poolLiquidityByPool?.[p.ammKey] ?? null : null),
+    }));
+  }
+
+  function divergenceInfo(
+    s: Slot, executablePriceUsd: number | null, source: string
+  ): Record<string, unknown> {
+    const info = {
+      poolPriceUsd: s.lastPriceUsd, executablePriceUsd,
+      divergencePct: divergencePct(s.lastPriceUsd, executablePriceUsd),
+      source, pool: s.pool, quoteSymbol: s.quoteSymbol,
+      monitoredLiquidityUsd: s.lastLiquidityUsd,
+      priceDataAgeMs: s.priceChangedAtMs ? Date.now() - s.priceChangedAtMs : null,
+    };
+    s.lastDivergence = info;
+    return info;
+  }
+
+  /** Alerta de rota/impacto: evento + campo no slot/UI, nunca bloqueio. */
+  function checkRouteAlert(
+    s: Slot, q: ExecutableQuote | null | undefined,
+    stage: string, kind: string
+  ): RouteAlert {
+    const alert = routeAlert({
+      priceImpactPct: q?.priceImpactPct ?? null,
+      monitoredLiquidityUsd: s.lastLiquidityUsd,
+      routePools: enrichRoutePools(s, q),
+    });
+    if (alert.alert) {
+      s.lastRouteAlert = alert;
+      dossierOf(s).event("alerta_rota_execucao", { stage, kind, ...alert });
+      uiEvent("alerta_rota_execucao", s,
+        `${kind}: ${alert.reasons.join(", ")} (não bloqueia a ordem manual)`);
+    }
+    return alert;
+  }
+
   // ------------------------------------------------------------ compra
   async function doBuy(
     s: Slot, sol: number, kind: "primeira_compra" | "recompra_automatica" | "recompra_manual",
     trigger: Record<string, unknown>
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<{ ok: boolean; error?: string; refusedDivergence?: boolean }> {
     const d = dossierOf(s);
     if (s.busy) return { ok: false, error: "slot ocupado executando outra operação" };
     if (!solPriceUsd) {
@@ -532,7 +610,43 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     s.pendingIntent = { kind: "buy", sol, startedAtMs: Date.now(), walletBalBeforeRaw: walletBefore?.toString() ?? null };
     persist(); writeState(true);
     const quote = await deps.quoteBuy(s.mint, sol, solPriceUsd).catch((e) => null);
-    d.event("decisao_compra", { kind, sol, trigger, quote });
+    const execPriceUsd = quote?.ok ? executableBuyPriceUsd({
+      sol, solPriceUsd, outAmountRaw: quote.outAmount, decimals: s.decimals,
+    }) : null;
+    const divergence = divergenceInfo(s, execPriceUsd, "quote_compra");
+    const route = checkRouteAlert(s, quote, "decisao", kind);
+    d.event("decisao_compra", {
+      kind, sol, trigger, quote, executablePriceUsd: execPriceUsd,
+      divergence, routeAlert: route,
+    });
+    // Gatilho executável (caso RUNES): recuo no pool sem recuo no preço
+    // que realmente executa não compra neste ciclo, sem consumir tentativa.
+    if (quote?.ok && kind !== "recompra_manual") {
+      const check = kind === "primeira_compra"
+        ? firstBuyExecutableCheck({
+            executablePriceUsd: execPriceUsd, peakPriceUsd: s.peakPriceUsd,
+            dipPct: s.params.firstBuyDipPct,
+          })
+        : executableRebuyCheck({
+            executablePriceUsd: execPriceUsd,
+            lastBuyPriceUsd: s.position.lastBuyPriceUsd,
+            dipMinPct: s.params.rebuyDipMinPct ?? 0,
+            dipMaxPct: s.params.rebuyDipMaxPct ?? 100,
+          });
+      if (!check.ok) {
+        s.busy = false; s.status = prevStatus; s.pendingIntent = null;
+        s.buyCooldownUntilMs = Date.now() + 15_000;
+        const error = `compra recusada por divergência pool×executável: ${check.reason}`;
+        d.event(kind === "primeira_compra"
+          ? "primeira_compra_recusada_divergencia" : "recompra_recusada_divergencia", {
+          kind, sol, trigger, check, divergence, routeAlert: route,
+          note: "recuo do pool monitorado sem recuo equivalente no preço executável; tentativa/recompra não consumida, reavalia em 15s",
+        });
+        uiEvent("compra_recusada_divergencia", s, error);
+        persist(); writeState(true);
+        return { ok: false, error, refusedDivergence: true };
+      }
+    }
     if (quote && !quote.ok) {
       s.busy = false; s.status = prevStatus; s.pendingIntent = null;
       s.lastError = quote.error ?? "quote de compra falhou";
@@ -589,6 +703,8 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       slippageVsQuotePct: quoteOut && quoteOut > 0n
         ? (Number(tokensRaw) / Number(quoteOut) - 1) * 100 : null,
       rentEstSol: s.rentEstSol, ataExistedBefore: s.ataExistedBefore,
+      executablePriceUsd: execPriceUsd, fillDivergence: divergenceInfo(s, fillPriceUsd, "fill_compra"),
+      routePools: enrichRoutePools(s, quote), routeAlert: route,
       positionAfter: s.position, rebuyAutoRemaining: s.rebuyAutoRemaining,
     });
     transactions.push({
@@ -615,10 +731,18 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     s.pendingIntent = { kind: "sell", startedAtMs: Date.now() };
     persist(); writeState(true);
     const quote = await deps.quoteSell(s.mint, held).catch(() => null);
+    const execSellPriceUsd = quote?.ok && solPriceUsd ? executableSellPriceUsd({
+      outSol: Number(quote.outAmount) / 1e9, solPriceUsd,
+      tokensRaw: held, decimals: s.decimals,
+    }) : null;
+    const sellDivergence = divergenceInfo(s, execSellPriceUsd, "quote_venda");
+    const sellRoute = checkRouteAlert(s, quote, "decisao", `venda_${reason}`);
     d.event("decisao_venda", {
       reason, trigger, quote,
       netSellEstSol: quote?.ok ? netSellEstimate(s, quote) : null,
       costBasisSol: s.position.costBasisSol,
+      executablePriceUsd: execSellPriceUsd, divergence: sellDivergence,
+      routeAlert: sellRoute,
     });
     let lastError = "venda falhou";
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -665,6 +789,8 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           quoteOutAmount: quote?.outAmount ?? null,
           quoteThreshold: quote?.otherAmountThreshold ?? null,
           basisBeforeSol: basisBefore, ata: ataInfo, ataAdjustmentSol,
+          executablePriceUsd: execSellPriceUsd, divergence: sellDivergence,
+          routePools: enrichRoutePools(s, quote), routeAlert: sellRoute,
         });
         const result = {
           exitReason: reason,
@@ -723,6 +849,9 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
 
   // ------------------------------------------------- contrafactual/risco
   async function refreshRiskAndCounterfactual(s: Slot, flow: market.PoolPoll["flow"]) {
+    if (s.riskRefreshInFlight) return;
+    s.riskRefreshInFlight = true;
+    try {
     const d = dossierOf(s);
     const [audit, info] = await Promise.all([
       deps.fetchJupiterAudit(s.mint).catch(() => null),
@@ -799,8 +928,27 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       }) : null,
       at: new Date().toISOString(),
     };
-    d.event("risco_e_contrafactual", { risk: s.risk, counterfactual: s.counterfactual });
+    // Um evento por avaliação material: reavaliação idêntica (ex. poll
+    // concorrente na abertura, caso RUNES seq 3/4) não duplica o dossiê.
+    const material = riskMaterialSnapshot({
+      tier: riskAssess.tier, score: riskAssess.score,
+      absoluteFlags: s.riskFlags, isSus: audit?.isSus ?? false,
+      organicScore: audit?.organicScore ?? null,
+      topHoldersPct: audit?.topHoldersPct ?? null,
+      mintAuthorityActive: info?.mintAuthorityActive ?? null,
+      freezeAuthorityActive: info?.freezeAuthorityActive ?? null,
+      profile, verdictPass: verdict?.pass ?? null,
+      wouldEnterAuto: profile === "fluxo" && !veto, trapVeto: veto,
+    });
+    const changed = changedMaterialFields(s.lastRiskMaterial ?? null, material);
+    if (changed.length) {
+      s.lastRiskMaterial = material;
+      d.event("risco_e_contrafactual", {
+        risk: s.risk, counterfactual: s.counterfactual, changedFields: changed,
+      });
+    }
     syncDossier(s);
+    } finally { s.riskRefreshInFlight = false; }
   }
 
   async function refreshCandles(s: Slot, flow: market.PoolPoll["flow"]) {
@@ -816,6 +964,31 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       }
       s.verdict = evaluateOpportunity(candles, flow, oppCfg);
       s.verdictAtMs = Date.now();
+      // Degradação de candles destacada: features/contrafactual ficam
+      // cegos, mas posição e gatilhos de quote seguem operando.
+      if (candles.length < 8) {
+        const cause = s.quoteSymbol && s.quoteSymbol !== "SOL"
+          ? `candles insuficientes (${candles.length}/8) em pool quote ${s.quoteSymbol} (fonte Gecko)`
+          : `candles insuficientes (${candles.length}/8) na fonte Gecko`;
+        if (!s.dataDegradation?.candlesDegraded) {
+          s.dataDegradation = { candlesDegraded: true, sinceMs: Date.now(), cause, candles: candles.length };
+          dossierOf(s).event("degradacao_dados_candles", {
+            candles: candles.length, cause, quoteSymbol: s.quoteSymbol,
+            pool: s.pool, exposed: BigInt(s.position.tokensRaw) > 0n,
+            note: "features/contrafactual degradados; gatilhos de quote (lucro/SL/recuo executável) seguem ativos",
+          });
+          uiEvent("degradacao_dados_candles", s, cause);
+        } else {
+          s.dataDegradation.candles = candles.length;
+          s.dataDegradation.cause = cause;
+        }
+      } else if (s.dataDegradation?.candlesDegraded) {
+        dossierOf(s).event("dados_candles_recuperados", {
+          candles: candles.length,
+          degradedForMs: s.dataDegradation.sinceMs ? Date.now() - s.dataDegradation.sinceMs : null,
+        });
+        s.dataDegradation = { candlesDegraded: false, sinceMs: null, cause: null, candles: candles.length };
+      }
       dossierOf(s).event("candles_verdict", {
         candles: candles.length, verdict: {
           pass: s.verdict.pass, profile: s.verdict.profile,
@@ -825,6 +998,16 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         lastCandles: candles.slice(-15),
       });
     } catch (err) {
+      const cause = `fetch de candles falhou: ${String(err)}`;
+      if (!s.dataDegradation?.candlesDegraded) {
+        s.dataDegradation = { candlesDegraded: true, sinceMs: Date.now(), cause, candles: null };
+        dossierOf(s).event("degradacao_dados_candles", {
+          candles: null, cause, quoteSymbol: s.quoteSymbol, pool: s.pool,
+          exposed: BigInt(s.position.tokensRaw) > 0n,
+          note: "features/contrafactual degradados; gatilhos de quote seguem ativos",
+        });
+        uiEvent("degradacao_dados_candles", s, cause);
+      }
       dossierOf(s).event("candles_falhou", { error: String(err) });
     }
     try {
@@ -1012,6 +1195,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     const prevPrice = s.lastPriceUsd;
     const prevLiq = s.lastLiquidityUsd;
     if (poll.priceUsd && poll.priceUsd > 0) {
+      if (poll.priceUsd !== s.lastPriceUsd) s.priceChangedAtMs = Date.now();
       s.lastPriceUsd = poll.priceUsd;
       if (!s.peakPriceUsd || poll.priceUsd > s.peakPriceUsd) s.peakPriceUsd = poll.priceUsd;
       s.deadPolls = 0;
@@ -1036,6 +1220,8 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
             candidates: sel.candidates,
           });
           s.pool = sel.chosen.pool;
+          s.poolLiquidityByPool = Object.fromEntries(
+            sel.candidates.map((c) => [c.pool, c.liquidityUsd]));
           s.quoteSymbol = sel.chosen.quoteSymbol;
           s.lastPriceUsd = sel.chosen.priceUsd;
           s.deadPolls = 0;
@@ -1090,10 +1276,26 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       : null;
 
     const m = s.verdict?.metrics;
+    const execSellPriceUsd = quoteSell?.ok && solPriceUsd && held > 0n
+      ? executableSellPriceUsd({
+          outSol: Number(quoteSell.outAmount) / 1e9, solPriceUsd,
+          tokensRaw: held, decimals: s.decimals,
+        }) : null;
+    const snapshotDivergence = divergenceInfo(s, execSellPriceUsd, "quote_venda_snapshot");
+    const snapshotRoute = quoteSell
+      ? routeAlert({
+          priceImpactPct: quoteSell.priceImpactPct,
+          monitoredLiquidityUsd: s.lastLiquidityUsd,
+          routePools: enrichRoutePools(s, quoteSell),
+        }) : null;
+    if (snapshotRoute?.alert) s.lastRouteAlert = snapshotRoute;
     d.snapshot({
       kind: "poll", status: s.status, mode: opts.mode,
       priceUsd: s.lastPriceUsd, priceSource: poll.source,
       priceAgeMs: Date.now() - poll.fetchedAtMs,
+      priceFetchAgeMs: Date.now() - poll.fetchedAtMs,
+      priceDataAgeMs: s.priceChangedAtMs ? Date.now() - s.priceChangedAtMs : null,
+      priceUnchangedMs: s.priceChangedAtMs ? Date.now() - s.priceChangedAtMs : null,
       liquidityUsd: s.lastLiquidityUsd,
       reserveBase: poll.reserveBase, reserveQuote: poll.reserveQuote,
       pool: s.pool, quoteSymbol: s.quoteSymbol,
@@ -1108,7 +1310,15 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         volAccel1m: m.volAccel1m, volAccel3m: m.volAccel3m,
         candles: m.candles, verdictAgeMs: Date.now() - s.verdictAtMs,
       } : null,
-      lastSwap: s.lastSwap,
+      lastSwap: s.lastSwap ? {
+        ...s.lastSwap,
+        ageMs: typeof (s.lastSwap as any).tsMs === "number"
+          ? Date.now() - (s.lastSwap as any).tsMs : null,
+        divergencePct: divergencePct(s.lastPriceUsd, (s.lastSwap as any).priceUsd),
+      } : null,
+      divergence: snapshotDivergence,
+      routeAlert: snapshotRoute,
+      dataDegradation: s.dataDegradation,
       solPriceUsd, solPriceAgeMs: solPriceAtMs ? Date.now() - solPriceAtMs : null,
       position: {
         tokensRaw: s.position.tokensRaw, costBasisSol: s.position.costBasisSol,
@@ -1118,13 +1328,31 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         ok: quoteSell.ok, error: quoteSell.error ?? null,
         outAmount: quoteSell.outAmount, threshold: quoteSell.otherAmountThreshold,
         priceImpactPct: quoteSell.priceImpactPct, route: quoteSell.routeLabel,
+        routePools: enrichRoutePools(s, quoteSell),
         netSellEstSol: exit?.netSellSol ?? null,
+        executablePriceUsd: execSellPriceUsd,
+        fetchedAtMs: quoteSell.fetchedAtMs,
+        quoteAgeMs: Date.now() - quoteSell.fetchedAtMs,
+        // Snapshot reaproveita o quote do ciclo de decisão (sem chamada
+        // extra à Jupiter só p/ registrar).
+        reusedForSnapshot: true, source: "ciclo_decisao_poll",
       } : null,
       pnlUnrealized: exit ? { pnlSol: exit.pnlSol, pnlPct: exit.pnlPct } : null,
-      distances: exit ? {
-        toProfitPct: exit.distanceToProfitPct, toStopPct: exit.distanceToStopPct,
-        profitTargetSol: exit.profitTargetSol, stopLossFloorSol: exit.stopLossFloorSol,
-      } : null,
+      distances: {
+        toProfitPct: exit?.distanceToProfitPct ?? null,
+        toStopPct: exit?.distanceToStopPct ?? null,
+        profitTargetSol: exit?.profitTargetSol ?? null,
+        stopLossFloorSol: exit?.stopLossFloorSol ?? null,
+        toFirstBuyDipPct: dipInfo && !s.firstBuyDone
+          ? s.params.firstBuyDipPct - dipInfo.dipFromPeakPct : null,
+        toRebuy: rebuyInfo ? {
+          dipPoolPct: rebuyInfo.dipPct, kind: rebuyInfo.kind,
+          range: [s.params.rebuyDipMinPct, s.params.rebuyDipMaxPct],
+          remaining: s.rebuyAutoRemaining,
+          distanceToRangeMinPct: (s.params.rebuyDipMinPct ?? 0) - rebuyInfo.dipPct,
+          note: "disparo exige recuo também no preço executável (quote de compra)",
+        } : null,
+      },
       firstBuy: { dipFromPeakPct: dipInfo?.dipFromPeakPct ?? null, peakPriceUsd: s.peakPriceUsd, done: s.firstBuyDone },
       rebuy: rebuyInfo ? { ...rebuyInfo, remaining: s.rebuyAutoRemaining } : null,
       exposedSec: s.firstBuyAtMs ? (Date.now() - s.firstBuyAtMs) / 1000 : null,
@@ -1155,6 +1383,17 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     }
 
     // Primeira compra (imediata ou no recuo desde o topo pós-start).
+    // Freio Muse: entrada nova pausada não compra; saída acima já rodou.
+    if (!s.firstBuyDone && !s.params.sellOnly && entriesPaused() && dipInfo?.reached) {
+      const key = `${s.id}:primeira_compra`;
+      if (!pauseBlockNoted.has(key)) {
+        pauseBlockNoted.add(key);
+        d.event("entrada_pausada_api_muse", { kind: "primeira_compra", reason: musePause.reason, untilMs: musePause.untilMs });
+        uiEvent("entrada_pausada_api_muse", s, "primeira compra bloqueada pelo freio Muse");
+      }
+      writeState(true);
+      return;
+    }
     if (!s.firstBuyDone && !s.params.sellOnly && s.lastPriceUsd &&
         Date.now() >= s.buyCooldownUntilMs && s.firstBuyAttempts < 5) {
       if (dipInfo?.reached) {
@@ -1163,7 +1402,9 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           dipFromPeakPct: dipInfo.dipFromPeakPct, peakPriceUsd: s.peakPriceUsd,
           priceUsd: s.lastPriceUsd, attempt: s.firstBuyAttempts,
         });
-        if (!r.ok) {
+        if (!r.ok && r.refusedDivergence) {
+          s.firstBuyAttempts = Math.max(0, s.firstBuyAttempts - 1);
+        } else if (!r.ok) {
           s.buyCooldownUntilMs = Date.now() + 30_000;
           if (s.firstBuyAttempts >= 5) {
             s.lastError = `primeira compra falhou 5x: ${r.error}`;
@@ -1174,7 +1415,19 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       }
     }
 
-    // Recompra automática dentro do range.
+    // Recompra automática dentro do range (freio Muse bloqueia; a
+    // recompra pelo botão do dono e as saídas seguem livres).
+    if (held > 0n && !s.params.sellOnly && s.params.rebuySol && entriesPaused() &&
+        s.rebuyAutoRemaining > 0 && rebuyInfo?.kind === "dentro_do_range") {
+      const key = `${s.id}:recompra_automatica`;
+      if (!pauseBlockNoted.has(key)) {
+        pauseBlockNoted.add(key);
+        d.event("entrada_pausada_api_muse", { kind: "recompra_automatica", dipPct: rebuyInfo.dipPct, reason: musePause.reason, untilMs: musePause.untilMs });
+        uiEvent("entrada_pausada_api_muse", s, "recompra automática bloqueada pelo freio Muse");
+      }
+      writeState(true);
+      return;
+    }
     if (held > 0n && !s.params.sellOnly && s.params.rebuySol &&
         s.rebuyAutoRemaining > 0 && rebuyInfo &&
         Date.now() >= s.buyCooldownUntilMs && s.rebuyAttempts < 3) {
@@ -1184,7 +1437,9 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           dipPct: rebuyInfo.dipPct, lastBuyPriceUsd: s.position.lastBuyPriceUsd,
           priceUsd: s.lastPriceUsd, remainingBefore: s.rebuyAutoRemaining,
         });
-        if (!r.ok) s.buyCooldownUntilMs = Date.now() + 30_000;
+        if (!r.ok && r.refusedDivergence)
+          s.rebuyAttempts = Math.max(0, s.rebuyAttempts - 1);
+        else if (!r.ok) s.buyCooldownUntilMs = Date.now() + 30_000;
         return;
       }
       if (rebuyInfo.kind === "fora_do_range_alem_do_max" && !s.rebuyOutOfRangeLatch) {
@@ -1208,6 +1463,11 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     const v = validateManualParams(cmd.params);
     if (!v.ok) { ack(cmd, "erro", v.error); return; }
     const params = v.params;
+    if (entriesPaused() && !params.sellOnly) {
+      uiEvent("entrada_pausada_api_muse", null, `add_opportunity ${params.mint} recusado pelo freio Muse`);
+      ack(cmd, "erro", "entradas manuais pausadas pela API Muse (freio) — apenas-vender e saídas seguem livres");
+      return;
+    }
     if (slots.size >= MANUAL_MAX_SLOTS) {
       ack(cmd, "erro", `3 slots manuais ocupados — feche um antes de adicionar`);
       return;
@@ -1340,6 +1600,10 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       lastPollAtMs: 0, lastCandleAtMs: 0, lastSigPollAtMs: 0,
       deadPolls: 0, lastError: null, pendingIntent: null,
       basisSource: adopted?.source ?? null,
+      poolLiquidityByPool: Object.fromEntries(
+        sel.candidates.map((c) => [c.pool, c.liquidityUsd])),
+      priceChangedAtMs: Date.now(), lastRouteAlert: null,
+      lastDivergence: null, dataDegradation: null, lastRiskMaterial: null,
     };
     if (watchWallet) {
       const sigs0 = await deps.walletSignatures(watchWallet, 1).catch(() => []);
@@ -1418,6 +1682,31 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     }
     persist();
     switch (cmd.command) {
+      case "muse_pause_entries": {
+        const minutes = cmd.minutes && cmd.minutes > 0 ? cmd.minutes : null;
+        musePause = {
+          paused: true, sinceMs: Date.now(),
+          untilMs: minutes ? Date.now() + minutes * 60_000 : null,
+          reason: cmd.reason ?? null,
+        };
+        pauseBlockNoted.clear();
+        for (const s of slots.values())
+          dossierOf(s).event("entradas_pausadas_api_muse", { minutes, reason: musePause.reason, untilMs: musePause.untilMs, commandId: cmd.id });
+        uiEvent("entradas_pausadas_api_muse", null, musePause.reason ?? (minutes ? `por ${minutes}min` : "até resume"));
+        persist(); writeState(true);
+        ack(cmd, "ok", minutes ? `entradas manuais pausadas por ${minutes}min (saídas livres)` : "entradas manuais pausadas até resume (saídas livres)");
+        return;
+      }
+      case "muse_resume_entries": {
+        musePause = { paused: false, sinceMs: null, untilMs: null, reason: null };
+        pauseBlockNoted.clear();
+        for (const s of slots.values())
+          dossierOf(s).event("entradas_retomadas_api_muse", { reason: cmd.reason ?? null, commandId: cmd.id });
+        uiEvent("entradas_retomadas_api_muse", null, cmd.reason ?? "");
+        persist(); writeState(true);
+        ack(cmd, "ok", "entradas manuais retomadas");
+        return;
+      }
       case "add_opportunity":
         await addOpportunity(cmd);
         return;
@@ -1542,6 +1831,14 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     if (existsSync(stopPath)) stopped = true;
     if (opts.maxRuntimeMs && Date.now() - startedAtMs >= opts.maxRuntimeMs) stopped = true;
     if (stopped) break;
+    if (musePause.paused && musePause.untilMs != null && Date.now() >= musePause.untilMs) {
+      musePause = { paused: false, sinceMs: null, untilMs: null, reason: null };
+      pauseBlockNoted.clear();
+      for (const s of slots.values())
+        dossierOf(s).event("entradas_retomadas_api_muse", { reason: "auto-resume por tempo" });
+      uiEvent("entradas_retomadas_api_muse", null, "auto-resume por tempo");
+      persist();
+    }
     checkCommands();
     if (Date.now() - lastSolRefresh > 60_000) {
       lastSolRefresh = Date.now();

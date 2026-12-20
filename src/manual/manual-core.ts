@@ -9,7 +9,9 @@
  *   acumulado (compras + recompras + taxas/rent pagos, base proporcional
  *   após venda externa parcial).
  * - Recompra automática: queda desde o preço da última compra dentro do
- *   range [min,max]%; salto para além do max NÃO recompra fora do range.
+ *   range [min,max]% medida no pool monitorado E no preço executável
+ *   (quote de compra); salto para além do max NÃO recompra fora do range.
+ *   Caso RUNES 2026-12-20: recuo 2,51% no pool / 0,56% no fill não recompra.
  * - Sem limite de tempo de exposição.
  */
 
@@ -324,7 +326,11 @@ export type ManualCommandName =
   | "sell_now"
   | "rebuy_manual"
   | "confirm_risk"
-  | "cancel_slot";
+  | "cancel_slot"
+  /** Freio da API Muse: pausa entradas novas (add/1ª compra/recompra
+   *  automática) sem bloquear saídas nem botões do dono. */
+  | "muse_pause_entries"
+  | "muse_resume_entries";
 
 export interface ManualCommand {
   seq: number;
@@ -335,6 +341,10 @@ export interface ManualCommand {
   slotId?: string;
   params?: ManualParams;
   rebuySol?: number;
+  /** muse_pause_entries: auto-resume opcional em minutos. */
+  minutes?: number;
+  /** muse_pause_entries/resume: motivo registrado no dossiê/state. */
+  reason?: string;
 }
 
 export interface ManualCommandQueue {
@@ -398,4 +408,161 @@ export function excursionStats(pnlPcts: number[]): {
     maePct: Math.min(...pnlPcts),
     maxDrawdownPct: maxDd,
   };
+}
+
+// ------------------------------------------- divergência pool × executável
+
+/** Limiares de alerta de rota (não bloqueiam a ordem manual do dono). */
+export const ROUTE_IMPACT_ALERT_PCT = 1;
+export const ROUTE_LIQ_ALERT_RATIO = 0.1;
+
+/** Divergência % do preço executável contra o pool monitorado. */
+export function divergencePct(
+  poolPriceUsd: number | null | undefined,
+  executablePriceUsd: number | null | undefined
+): number | null {
+  if (!poolPriceUsd || !executablePriceUsd || poolPriceUsd <= 0) return null;
+  return (executablePriceUsd / poolPriceUsd - 1) * 100;
+}
+
+/** Preço implícito USD/token de um quote de compra (SOL -> tokens). */
+export function executableBuyPriceUsd(opts: {
+  sol: number; solPriceUsd: number; outAmountRaw: string; decimals: number;
+}): number | null {
+  const tokensUi = Number(opts.outAmountRaw) / 10 ** opts.decimals;
+  if (!(tokensUi > 0) || !(opts.sol > 0) || !(opts.solPriceUsd > 0)) return null;
+  return (opts.sol * opts.solPriceUsd) / tokensUi;
+}
+
+/** Preço implícito USD/token de um quote de venda (tokens -> SOL). */
+export function executableSellPriceUsd(opts: {
+  outSol: number; solPriceUsd: number; tokensRaw: bigint; decimals: number;
+}): number | null {
+  const tokensUi = Number(opts.tokensRaw) / 10 ** opts.decimals;
+  if (!(tokensUi > 0) || !(opts.outSol > 0) || !(opts.solPriceUsd > 0)) return null;
+  return (opts.outSol * opts.solPriceUsd) / tokensUi;
+}
+
+export interface RoutePoolInfo {
+  ammKey: string | null;
+  label: string | null;
+  inputMint: string | null;
+  outputMint: string | null;
+  percent: number | null;
+  /** Liquidez USD do pool da rota quando conhecida (candidatos), senão null. */
+  liquidityUsd: number | null;
+}
+
+export interface RouteAlert {
+  alert: boolean;
+  reasons: string[];
+  priceImpactPct: number | null;
+  monitoredLiquidityUsd: number | null;
+  minRouteLiquidityUsd: number | null;
+  routePools: RoutePoolInfo[];
+}
+
+/**
+ * Alerta de rota: impacto >1% ou pool da rota com liquidez conhecida
+ * <10% da liquidez do pool monitorado. Alerta e registro, nunca bloqueio
+ * da ordem manual.
+ */
+export function routeAlert(opts: {
+  priceImpactPct: number | null | undefined;
+  monitoredLiquidityUsd: number | null | undefined;
+  routePools: RoutePoolInfo[];
+}): RouteAlert {
+  const reasons: string[] = [];
+  const impact = opts.priceImpactPct ?? null;
+  if (impact != null && impact > ROUTE_IMPACT_ALERT_PCT)
+    reasons.push(`impacto_${impact.toFixed(2)}pct_acima_de_${ROUTE_IMPACT_ALERT_PCT}pct`);
+  const known = opts.routePools
+    .map((p) => p.liquidityUsd)
+    .filter((v): v is number => v != null && Number.isFinite(v));
+  const minRoute = known.length ? Math.min(...known) : null;
+  const monitored = opts.monitoredLiquidityUsd ?? null;
+  if (minRoute != null && monitored != null && monitored > 0 &&
+      minRoute < monitored * ROUTE_LIQ_ALERT_RATIO)
+    reasons.push(
+      `pool_rota_liq_usd_${Math.round(minRoute)}_abaixo_de_10pct_do_monitorado_${Math.round(monitored)}`
+    );
+  return {
+    alert: reasons.length > 0, reasons, priceImpactPct: impact,
+    monitoredLiquidityUsd: monitored, minRouteLiquidityUsd: minRoute,
+    routePools: opts.routePools,
+  };
+}
+
+/**
+ * Recompra automática no preço executável: o recuo desde o último fill,
+ * medido no quote de compra atual, precisa estar dentro do range.
+ * Recuo executável abaixo do min (caso RUNES) recusa sem consumir.
+ */
+export function executableRebuyCheck(opts: {
+  executablePriceUsd: number | null;
+  lastBuyPriceUsd: number | null;
+  dipMinPct: number;
+  dipMaxPct: number;
+}): { ok: boolean; dipExecutablePct: number | null; reason: string } {
+  if (!opts.executablePriceUsd || !opts.lastBuyPriceUsd)
+    return { ok: false, dipExecutablePct: null, reason: "sem_preco_executavel" };
+  const dip = (1 - opts.executablePriceUsd / opts.lastBuyPriceUsd) * 100;
+  if (dip < opts.dipMinPct - 1e-9)
+    return { ok: false, dipExecutablePct: dip, reason: "recuo_executavel_abaixo_do_range" };
+  if (dip > opts.dipMaxPct + 1e-9)
+    return { ok: false, dipExecutablePct: dip, reason: "recuo_executavel_alem_do_max" };
+  return { ok: true, dipExecutablePct: dip, reason: "dentro_do_range_executavel" };
+}
+
+/**
+ * 1ª compra com recuo: se o preço executável estimado está acima do topo
+ * de referência (recuo executável negativo), não compra neste ciclo.
+ * Recuo 0 (imediata) não é recusado por divergência.
+ */
+export function firstBuyExecutableCheck(opts: {
+  executablePriceUsd: number | null;
+  peakPriceUsd: number | null;
+  dipPct: number;
+}): { ok: boolean; dipExecutablePct: number | null; reason: string } {
+  if (opts.dipPct <= 0)
+    return { ok: true, dipExecutablePct: null, reason: "imediata_sem_recuo" };
+  if (!opts.executablePriceUsd || !opts.peakPriceUsd)
+    return { ok: false, dipExecutablePct: null, reason: "sem_preco_executavel" };
+  const dip = (1 - opts.executablePriceUsd / opts.peakPriceUsd) * 100;
+  if (dip < 0)
+    return { ok: false, dipExecutablePct: dip, reason: "recuo_executavel_negativo_acima_do_topo" };
+  return { ok: true, dipExecutablePct: dip, reason: "recuo_executavel_nao_negativo" };
+}
+
+/** Campos materiais p/ deduplicar risco_e_contrafactual. */
+export function riskMaterialSnapshot(input: {
+  tier: string | null; score: number | null; absoluteFlags: string[];
+  isSus: boolean; organicScore: number | null; topHoldersPct: number | null;
+  mintAuthorityActive: boolean | null; freezeAuthorityActive: boolean | null;
+  profile: string | null; verdictPass: boolean | null;
+  wouldEnterAuto: boolean; trapVeto: string | null;
+}): Record<string, unknown> {
+  const bucket = (v: number | null, step: number) =>
+    v == null ? null : Math.round(v / step) * step;
+  return {
+    tier: input.tier, score: input.score,
+    absoluteFlags: [...input.absoluteFlags].sort(),
+    isSus: input.isSus,
+    organicScoreBucket: bucket(input.organicScore, 5),
+    topHoldersBucket: bucket(input.topHoldersPct, 5),
+    mintAuthorityActive: input.mintAuthorityActive,
+    freezeAuthorityActive: input.freezeAuthorityActive,
+    profile: input.profile, verdictPass: input.verdictPass,
+    wouldEnterAuto: input.wouldEnterAuto, trapVeto: input.trapVeto,
+  };
+}
+
+export function changedMaterialFields(
+  prev: Record<string, unknown> | null,
+  next: Record<string, unknown>
+): string[] {
+  if (!prev) return Object.keys(next);
+  return Object.keys(next).filter(
+    (k) => JSON.stringify(prev[k]) !== JSON.stringify(next[k])
+  );
 }

@@ -8,14 +8,20 @@
  *   GET  /api/muse/journal?tail=N    últimas N linhas do journal da rodada
  *   GET  /api/muse/stream            SSE: state + eventos novos (~0,5s)
  *   POST /api/muse/command           pause/resume/veto/unveto/stop (ver
- *                                    src/scanner/muse-control.ts)
+ *                                    src/scanner/muse-control.ts);
+ *                                    pause/resume valem p/ o processo que
+ *                                    estiver rodando (auto ou manual)
+ *   GET  /api/muse/manual/state      state.json manual + frescor/processo
+ *   GET  /api/muse/manual/dossiers   lista de dossiês (resumo, sem snapshots)
+ *   GET  /api/muse/manual/dossier?id=&tail=&snapTail=
+ *                                    dossier.json + cauda events/snapshots
  *
  * Token próprio, separado do UI_TOKEN: quem tem o token Muse lê tudo e
  * freia a rodada, mas NÃO inicia live, NÃO compra/vende e NÃO muda config
  * (isso continua exigindo a UI + confirmação "LIVE" do dono).
  * Sem MUSE_API_TOKEN forte (>=24 chars) a API responde 503: desligada.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
@@ -24,11 +30,17 @@ import {
   parseMuseControlQueue,
   validateMuseCommand,
 } from "../src/scanner/muse-control.js";
+import {
+  parseManualCommandQueue,
+  type ManualCommand,
+} from "../src/manual/manual-core.js";
 
 export interface MuseApiOptions {
   dataDir: string;
+  /** Dossiês/estado do trade manual (data-manual/). */
+  manualDataDir: string;
   token: string;
-  processInfo: () => { running: boolean; mode: string | null };
+  processInfo: () => { running: boolean; mode: string | null; kind?: "auto" | "manual" | null };
 }
 
 const MIN_TOKEN_LEN = 24;
@@ -72,6 +84,49 @@ export function createMuseApi(opts: MuseApiOptions) {
   function stateAgeMs(state: ScannerState | null): number | null {
     const t = state?.updatedAt ? Date.parse(state.updatedAt) : NaN;
     return Number.isFinite(t) ? Date.now() - t : null;
+  }
+
+  function readManualState(): (Record<string, unknown> & { updatedAt?: string; running?: boolean }) | null {
+    const path = join(opts.manualDataDir, "state.json");
+    if (!existsSync(path)) return null;
+    try {
+      return JSON.parse(readFileSync(path, "utf8"));
+    } catch {
+      return null;
+    }
+  }
+
+  function manualStateAgeMs(state: { updatedAt?: string } | null): number | null {
+    const t = state?.updatedAt ? Date.parse(state.updatedAt) : NaN;
+    return Number.isFinite(t) ? Date.now() - t : null;
+  }
+
+  /** Manual vivo = processo manual da UI ou state fresco dizendo running. */
+  function manualRunning(state: { updatedAt?: string; running?: boolean } | null): boolean {
+    const proc = opts.processInfo();
+    if (proc.running && proc.kind === "manual") return true;
+    const age = manualStateAgeMs(state);
+    return !!state?.running && age != null && age < 15_000;
+  }
+
+  function dossierDirs(): string[] {
+    if (!existsSync(opts.manualDataDir)) return [];
+    return readdirSync(opts.manualDataDir).filter((name) => {
+      try {
+        return statSync(join(opts.manualDataDir, name)).isDirectory() &&
+          existsSync(join(opts.manualDataDir, name, "dossier.json"));
+      } catch { return false; }
+    });
+  }
+
+  function readJsonlTail(path: string, tail: number): unknown[] {
+    if (!existsSync(path)) return [];
+    const lines = readFileSync(path, "utf8").trimEnd().split("\n").filter(Boolean);
+    const rows: unknown[] = [];
+    for (const line of lines.slice(-tail)) {
+      try { rows.push(JSON.parse(line)); } catch { /* linha parcial */ }
+    }
+    return rows;
   }
 
   /** Rodada viva = state fresco dizendo running (vale p/ UI e terminal). */
@@ -123,14 +178,76 @@ export function createMuseApi(opts: MuseApiOptions) {
     const path = req.path.replace(/^\/api\/muse\//, "");
     if (req.method === "GET" && path === "health") {
       const state = readState();
+      const manual = readManualState();
+      const proc = opts.processInfo();
       res.json({
         ok: true,
         api: "muse",
-        process: opts.processInfo(),
+        process: { running: proc.running, mode: proc.mode, kind: proc.kind ?? null },
         scannerRunning: scannerRunning(state),
         stateAgeMs: stateAgeMs(state),
         mode: state?.mode ?? null,
         muse: state?.muse ?? null,
+        manualRunning: manualRunning(manual),
+        manualStateAgeMs: manualStateAgeMs(manual),
+        manualMode: manual?.mode ?? null,
+        manualMuse: manual?.muse ?? null,
+      });
+      return;
+    }
+    if (req.method === "GET" && path === "manual/state") {
+      const manual = readManualState();
+      const proc = opts.processInfo();
+      res.json({
+        ok: true,
+        state: manual,
+        process: { running: proc.running, mode: proc.mode, kind: proc.kind ?? null },
+        manualRunning: manualRunning(manual),
+        manualStateAgeMs: manualStateAgeMs(manual),
+      });
+      return;
+    }
+    if (req.method === "GET" && path === "manual/dossiers") {
+      const dossiers = dossierDirs().map((id) => {
+        try {
+          const d = JSON.parse(readFileSync(join(opts.manualDataDir, id, "dossier.json"), "utf8"));
+          return {
+            id: d.id ?? id, mint: d.mint ?? null, symbol: d.symbol ?? null,
+            mode: d.mode ?? null, status: d.status ?? null,
+            createdAt: d.createdAt ?? null, updatedAt: d.updatedAt ?? null,
+            closedAt: d.closedAt ?? null, result: d.result ?? null,
+          };
+        } catch {
+          return { id, mint: null, symbol: null, mode: null, status: "ilegivel",
+            createdAt: null, updatedAt: null, closedAt: null, result: null };
+        }
+      }).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+      res.json({ ok: true, dossiers });
+      return;
+    }
+    if (req.method === "GET" && path === "manual/dossier") {
+      const id = String(req.query.id ?? "");
+      // Anti path-traversal: só id simples que exista como dossiê.
+      if (!/^[\w][\w.-]*$/.test(id) || id.includes("..") || !dossierDirs().includes(id)) {
+        res.status(404).json({ ok: false, error: "dossiê não encontrado" });
+        return;
+      }
+      const tail = Math.min(500, Math.max(1, Number(req.query.tail ?? 100) || 100));
+      const snapTail = Math.min(50, Math.max(0, Number(req.query.snapTail ?? 20) || 0));
+      let dossier: unknown = null;
+      try {
+        dossier = JSON.parse(readFileSync(join(opts.manualDataDir, id, "dossier.json"), "utf8"));
+      } catch {
+        res.status(404).json({ ok: false, error: "dossiê ilegível" });
+        return;
+      }
+      res.json({
+        ok: true,
+        dossier,
+        events: readJsonlTail(join(opts.manualDataDir, id, "events.jsonl"), tail),
+        snapshots: snapTail > 0
+          ? readJsonlTail(join(opts.manualDataDir, id, "snapshots.jsonl"), snapTail)
+          : [],
       });
       return;
     }
@@ -191,10 +308,50 @@ export function createMuseApi(opts: MuseApiOptions) {
         return;
       }
       const state = readState();
+      const cmdName = validated.command.command;
+      // pause/resume valem p/ o processo rodando: manual recebe o freio
+      // equivalente pela fila de comandos dele (ack no state manual);
+      // veto/stop_round seguem exclusivos do automático.
+      const target = String((req.body as Record<string, unknown>)?.target ?? "");
+      const manual = readManualState();
+      const toManual = (cmdName === "pause_entries" || cmdName === "resume_entries") &&
+        (target === "manual" || (target !== "auto" && manualRunning(manual) && !scannerRunning(state)));
+      if (toManual) {
+        if (!manualRunning(manual)) {
+          res.status(409).json({ ok: false, error: "processo manual não está rodando; comando recusado" });
+          return;
+        }
+        mkdirSync(opts.manualDataDir, { recursive: true });
+        const queuePath = join(opts.manualDataDir, "commands.json");
+        const queue = existsSync(queuePath)
+          ? parseManualCommandQueue(readFileSync(queuePath, "utf8"))
+          : { seq: 0, commands: [] as ManualCommand[] };
+        const full: ManualCommand = {
+          seq: queue.seq + 1,
+          id: `muse-${cmdName}-${Date.now()}-${queue.seq + 1}`,
+          command: cmdName === "pause_entries" ? "muse_pause_entries" : "muse_resume_entries",
+          issuedAtMs: Date.now(),
+          minutes: validated.command.minutes,
+          reason: validated.command.reason,
+        };
+        queue.seq = full.seq;
+        queue.commands = [...queue.commands.slice(-100), full];
+        const tmp = `${queuePath}.tmp`;
+        writeFileSync(tmp, JSON.stringify(queue));
+        renameSync(tmp, queuePath);
+        res.json({
+          ok: true, target: "manual",
+          command: { seq: full.seq, id: full.id, command: cmdName, minutes: full.minutes, reason: full.reason },
+          note: "manual aplica em <=1s; ack consultável em GET /api/muse/manual/state (commandAcks). Saídas e botões do dono seguem livres.",
+        });
+        return;
+      }
       if (!scannerRunning(state)) {
         // Comando enfileirado sem rodada viva frearia a rodada seguinte
         // sem contexto: recusar é o comportamento seguro.
-        res.status(409).json({ ok: false, error: "scanner não está rodando; comando recusado" });
+        res.status(409).json({ ok: false, error: manualRunning(manual)
+          ? "processo MANUAL rodando: veto/stop_round são do automático; pause_entries/resume_entries freiam o manual"
+          : "nenhum processo rodando; comando recusado" });
         return;
       }
       mkdirSync(opts.dataDir, { recursive: true });

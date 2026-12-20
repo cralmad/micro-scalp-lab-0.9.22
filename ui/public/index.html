@@ -47,14 +47,14 @@ Lucro/Stop são sobre a posição inteira: líquido estimado da venda vs custo t
 <label>Mint da oportunidade * <input id="mMint" type="text" placeholder="mint base58" class="wMint" autocomplete="off"></label>
 <label>Valor da primeira compra (SOL) * <input id="mFirstBuy" type="number" min="0" step="0.01" placeholder="ex.: 0.10" class="w6"></label>
 <label>% Lucro mínimo * <input id="mMinProfit" type="number" min="0" step="0.1" placeholder="ex.: 2" class="w6"></label>
-<label>% recuo p/ primeira compra (desde o topo após o start; vazio/0 = imediata)
+<label>% recuo p/ primeira compra (desde o topo após o start, confirmado no preço executável; vazio/0 = imediata)
 <input id="mDip" type="number" min="0" step="0.1" placeholder="ex.: 3" class="w6"></label>
 <label>Stop Loss % * <input id="mStopLoss" type="number" min="0" max="100" step="0.1" placeholder="ex.: 3" class="w6"></label>
 </div>
 <div class="badges">
 <label>Valor de recompra automática (SOL, opcional) <input id="mRebuySol" type="number" min="0" step="0.01" placeholder="ex.: 0.05" class="w6"></label>
 <label>Quantidade de recompras (obrigatória se houver recompra) <input id="mRebuyCount" type="number" min="1" step="1" placeholder="ex.: 2" class="w6"></label>
-<label>Range % recuo recompra — de (desde a última compra) <input id="mRebuyMin" type="number" min="0" step="0.1" placeholder="ex.: 2" class="w6"></label>
+<label>Range % recuo recompra — de (desde a última compra, no pool E no preço executável) <input id="mRebuyMin" type="number" min="0" step="0.1" placeholder="ex.: 2" class="w6"></label>
 <label>até % <input id="mRebuyMax" type="number" min="0" step="0.1" placeholder="ex.: 5" class="w6"></label>
 <label><input id="mSellOnly" type="checkbox"> Apenas vender (adota saldo da carteira; sem entrada/recompra)</label>
 </div>
