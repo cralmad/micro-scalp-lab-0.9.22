@@ -748,6 +748,7 @@ export async function runScannerShadow(
     token.liquidityUsd = c.liquidityUsd;
     token.flow = c.flow;
     token.cheapScore = c.cheapScore;
+    token.peakCheapScore = Math.max(token.peakCheapScore ?? 0, c.cheapScore);
     token.lastSeenAtMs = nowMs;
     token.peakLiquidityUsd = Math.max(token.peakLiquidityUsd, c.liquidityUsd);
   }
@@ -1478,6 +1479,7 @@ export async function runScannerShadow(
     summary.verdicts++;
     if (verdict.pass) summary.verdictPass++;
     token.lowVolChecks =
+      verdict.metrics.candles >= 8 &&
       verdict.metrics.vol10Usd < cfg.opportunity.minVol10Usd
         ? token.lowVolChecks + 1
         : 0;

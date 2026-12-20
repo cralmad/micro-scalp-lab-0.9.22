@@ -37,6 +37,8 @@ export interface WatchToken extends Candidate {
   state: WatchState;
   enteredWatchAtMs: number;
   peakLiquidityUsd: number;
+  /** Maior cheapScore desde a entrada: decaimento não derruba proteção. */
+  peakCheapScore: number;
   candles: Candle1m[];
   verdict: OpportunityVerdict | null;
   lastCandleFetchAtMs: number;
@@ -278,6 +280,7 @@ export function toWatchToken(
     state: "WATCH",
     enteredWatchAtMs: nowMs,
     peakLiquidityUsd: c.liquidityUsd,
+    peakCheapScore: c.cheapScore,
     candles: [],
     verdict: null,
     lastCandleFetchAtMs: 0,
@@ -360,6 +363,7 @@ export interface EvictionInput {
   candles: Candle1m[];
   state: WatchState;
   cheapScore?: number;
+  peakCheapScore?: number;
 }
 
 export const MIN_DWELL_MS = 180_000;
@@ -379,14 +383,18 @@ export function evictionReason(t: EvictionInput): string | null {
       : 0;
   if (liqDropPct >= 45) return `liq_drop_${liqDropPct.toFixed(0)}pct`;
   const last2 = t.candles.slice(-2);
-  if (last2.length === 2 && last2.every((c) => c.volumeUsd <= 0))
+  if (last2.length === 2 && last2.every((c) => c.volumeUsd <= 0) &&
+      Math.max(t.cheapScore ?? 0, t.peakCheapScore ?? 0) < 80)
     return "sem_volume_2_candles";
   if (dwellMs < MIN_DWELL_MS) return null;
   if (t.state === "HOT" || t.state === "COOLDOWN") return null;
   const m = t.verdict?.metrics;
   // vol10 atrasado não expulsa volume vivo atual (PEPEMAS cheapScore
   // 83,7 volM5 US$12,2k expulso vol10_baixo em 183s).
-  if (t.lowVolChecks >= 2 && (t.cheapScore ?? 0) < 80) return "vol10_baixo_2_checks";
+  // vol10=0 sem candles é ausência de dado, não de volume (KIN3TIQ
+  // cheapScore 81,1 candles 3/8 expulso em 191s; PEPEMAS idem).
+  if (t.lowVolChecks >= 2 && Math.max(t.cheapScore ?? 0, t.peakCheapScore ?? 0) < 80 && t.candles.length >= 8)
+    return "vol10_baixo_2_checks";
   if (m && m.trend5Pct <= -15 && m.trend1Pct < 0)
     return `colapso_t5_${m.trend5Pct.toFixed(1)}pct`;
   if (
@@ -400,7 +408,7 @@ export function evictionReason(t: EvictionInput): string | null {
   // 5min joga fora a oportunidade que está formando (e/opt ciclo2:
   // cheapScore 83, +28,5% 5m, expulso 5min_sem_hot). Dwell 12min p/
   // score>=70; calmo continua saindo em 5.
-  const maxWithoutHot = (t.cheapScore ?? 0) >= 70 ? 720_000 : MAX_WATCH_WITHOUT_HOT_MS;
+  const maxWithoutHot = Math.max(t.cheapScore ?? 0, t.peakCheapScore ?? 0) >= 70 ? 720_000 : MAX_WATCH_WITHOUT_HOT_MS;
   if (!t.everHot && dwellMs >= maxWithoutHot)
     return "5min_sem_hot";
   return null;

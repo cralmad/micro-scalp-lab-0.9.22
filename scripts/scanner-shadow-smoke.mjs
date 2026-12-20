@@ -72,7 +72,8 @@ assert.equal(classifyWatchState(null, now, 0), "WATCH");
 const base = {
   nowMs: now, enteredWatchAtMs: now - 60_000, everHot: false,
   liquidityUsd: 40_000, peakLiquidityUsd: 40_000, lowVolChecks: 0,
-  lateralSinceMs: null, verdict: null, candles: [], state: "WATCH",
+  lateralSinceMs: null, verdict: null, state: "WATCH",
+  candles: Array.from({length:10},()=>({volumeUsd:1000})),
 };
 assert.equal(evictionReason({ ...base, liquidityUsd: 10_000 }), "liq_drop_75pct");
 assert.equal(evictionReason({ ...base, lowVolChecks: 5 }), null, "dwell mínimo");
@@ -84,6 +85,17 @@ assert.equal(
   evictionReason({ ...base, enteredWatchAtMs: now - 700_000 }),
   "5min_sem_hot"
 );
+// Regressão PEPEMAS/KIN3TIQ: cheapScore alto + candles insuficientes
+// (vol10=0 é ausência de dado) nunca expulso por vol10; decaimento do
+// cheapScore atual não derruba proteção de quem entrou >=80.
+assert.equal(evictionReason({ ...base, enteredWatchAtMs: now - 200_000,
+  lowVolChecks: 2, cheapScore: 83.7, peakCheapScore: 83.7,
+  candles: [{volumeUsd:0},{volumeUsd:0},{volumeUsd:0}] }), null, "PEPEMAS");
+assert.equal(evictionReason({ ...base, enteredWatchAtMs: now - 191_000,
+  lowVolChecks: 2, cheapScore: 72, peakCheapScore: 81.1,
+  candles: Array.from({length:6},()=>({volumeUsd:0})) }), null, "KIN3TIQ decay");
+assert.equal(evictionReason({ ...base, enteredWatchAtMs: now - 200_000,
+  lowVolChecks: 2, cheapScore: 60, peakCheapScore: 65 }), "vol10_baixo_2_checks");
 assert.equal(
   evictionReason({ ...base, enteredWatchAtMs: now - 700_000, state: "HOT" }),
   null
