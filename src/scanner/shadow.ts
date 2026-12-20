@@ -6,7 +6,8 @@
  * entrado (would_enter) e o retorno forward do sinal. Paper multi-token
  * é a etapa seguinte, com portfólio/posições — fora daqui de propósito.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { writeFileAtomicSync } from "../fs-atomic.js";
 import { dirname, join } from "node:path";
 import {
   evaluateOpportunity,
@@ -553,8 +554,8 @@ export async function runScannerShadow(
     if (running && nowMs - lastStateAtMs < 2_000) return;
     lastStateAtMs = nowMs;
     try {
-      const stateTmp = join(dirname(cfg.journalPath), "state.json.tmp");
-      writeFileSync(stateTmp, JSON.stringify({
+      // EPERM transitório no Windows: retry + tmp único, sem derrubar.
+      writeFileAtomicSync(join(dirname(cfg.journalPath), "state.json"), JSON.stringify({
         updatedAt: new Date(nowMs).toISOString(), running,
         startedAtMs, deadlineMs, journalPath: cfg.journalPath,
         mode: cfg.live ? "live" : cfg.paper ? "paper" : "shadow",
@@ -586,8 +587,7 @@ export async function runScannerShadow(
           api: { geckoRequests: geckoBudget.total, gecko429: geckoBudget.rateLimited,
             dexRequests: dexBudget.total, dex429: dexBudget.rateLimited } },
         events: recentEvents.slice(-600),
-      }));
-      renameSync(stateTmp, join(dirname(cfg.journalPath), "state.json"));
+      }), { retries: 6, baseDelayMs: 25 });
     } catch { /* UI é observadora: nunca derruba o scanner */ }
   };
 

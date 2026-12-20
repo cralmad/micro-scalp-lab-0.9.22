@@ -8,7 +8,8 @@
 import { config as loadEnv } from "dotenv";
 import express from "express";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileAtomicSync } from "../src/fs-atomic.js";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { authorizeUiRequest, SECURITY_HEADERS, validateBind } from "./security.js";
@@ -220,7 +221,7 @@ app.post("/api/manual/command", (req, res) => {
     return;
   }
   const name = String(req.body?.command || "");
-  if (!["add_opportunity", "sell_now", "rebuy_manual", "confirm_risk", "cancel_slot"].includes(name)) {
+  if (!["add_opportunity", "buy_now", "sell_now", "rebuy_manual", "confirm_risk", "cancel_slot"].includes(name)) {
     res.status(400).json({ ok: false, error: "command inválido" }); return;
   }
   const id = String(req.body?.id || "").slice(0, 80);
@@ -255,10 +256,12 @@ app.post("/api/manual/command", (req, res) => {
   const full: ManualCommand = { ...cmd, seq: queue.seq + 1, issuedAtMs: Date.now() };
   queue.seq = full.seq;
   queue.commands = [...queue.commands.slice(-100), full];
-  const tmp = queuePath + ".tmp";
-  writeFileSync(tmp, JSON.stringify(queue));
-  // rename atômico: executor nunca lê fila parcial.
-  renameSync(tmp, queuePath);
+  // rename atômico com retry EPERM: executor nunca lê fila parcial.
+  const wr = writeFileAtomicSync(queuePath, JSON.stringify(queue), { retries: 10, baseDelayMs: 50 });
+  if (!wr.ok) {
+    res.status(500).json({ ok: false, error: `falha ao enfileirar comando: ${wr.error}` });
+    return;
+  }
   res.json({ ok: true, seq: full.seq, command: name });
 });
 

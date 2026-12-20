@@ -82,7 +82,11 @@ $("slots").addEventListener("click",async ev=>{
 const btn=ev.target.closest("[data-slot-btn]");if(!btn)return;
 const slotId=btn.dataset.slotId,action=btn.dataset.slotBtn;
 const slot=(window.__manualSlots||[]).find(x=>x.id===slotId);if(!slot)return;
-if(action==="sell"){
+if(action==="buy-now"){
+const p=slot.params||{};
+if(!confirm(`Comprar agora ${slot.symbol||""} (${slot.mint})?\nValor da primeira compra: ${fmt(p.firstBuySol,4)} SOL\nPreço atual: $${fmt(slot.priceUsd,8)} (recuo atual ${fmt(slot.dipFromPeakPct)}% desde o topo; solicitado ${fmt(p.firstBuyDipPct)}%)\n\nCompra imediata IGNORANDO o recuo solicitado.`))return;
+await post("/api/manual/command",{command:"buy_now",id:cmdId(),slotId});}
+else if(action==="sell"){
 const pos=slot.position||{};
 if(!confirm(`Vender agora ${slot.symbol||""} (${slot.mint})?\nQuantidade: ${fmt(pos.tokensUi,6)} tokens\nLíquido estimado: ${fmt(pos.netSellEstSol,6)} SOL\nPnL estimado: ${fmt(pos.pnlSol,6)} SOL (${fmt(pos.pnlPct)}%)\nCusto total acumulado: ${fmt(pos.costBasisSol,6)} SOL`))return;
 await post("/api/manual/command",{command:"sell_now",id:cmdId(),slotId});}
@@ -192,6 +196,7 @@ ${x.dataDegradation?.candlesDegraded?`<span class="neg">⚠ Dados degradados: ${
 ${x.lastError?`<br><span class="neg">${esc(x.lastError)}</span>`:""}
 <div class="badges">
 ${waitingRisk?`<button data-slot-btn="confirm-risk" data-slot-id="${esc(x.id)}">⚠ Confirmar risco: ${esc((x.riskFlags||[]).join(", "))}</button>`:""}
+${x.status==="aguardando_recuo_primeira_compra"&&!p.sellOnly?`<button data-slot-btn="buy-now" data-slot-id="${esc(x.id)}" ${running?"":"disabled"} title="Compra o valor da primeira compra imediatamente, ignorando o recuo solicitado">Comprar agora (ignora recuo)</button>`:""}
 <button data-slot-btn="sell" data-slot-id="${esc(x.id)}" ${hasPos&&running?"":"disabled"}>Vender agora</button>
 <button data-slot-btn="rebuy" data-slot-id="${esc(x.id)}" ${!p.sellOnly&&running&&!waitingRisk?"":"disabled"}>Recompra</button>
 ${!hasPos?`<button data-slot-btn="cancel" data-slot-id="${esc(x.id)}" ${running?"":"disabled"}>Cancelar slot</button>`:""}

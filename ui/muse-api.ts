@@ -21,7 +21,8 @@
  * (isso continua exigindo a UI + confirmação "LIVE" do dono).
  * Sem MUSE_API_TOKEN forte (>=24 chars) a API responde 503: desligada.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { writeFileAtomicSync } from "../src/fs-atomic.js";
 import { basename, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
@@ -336,9 +337,11 @@ export function createMuseApi(opts: MuseApiOptions) {
         };
         queue.seq = full.seq;
         queue.commands = [...queue.commands.slice(-100), full];
-        const tmp = `${queuePath}.tmp`;
-        writeFileSync(tmp, JSON.stringify(queue));
-        renameSync(tmp, queuePath);
+        const wr = writeFileAtomicSync(queuePath, JSON.stringify(queue), { retries: 10, baseDelayMs: 50 });
+        if (!wr.ok) {
+          res.status(500).json({ ok: false, error: `falha ao enfileirar comando manual: ${wr.error}` });
+          return;
+        }
         res.json({
           ok: true, target: "manual",
           command: { seq: full.seq, id: full.id, command: cmdName, minutes: full.minutes, reason: full.reason },
@@ -365,9 +368,11 @@ export function createMuseApi(opts: MuseApiOptions) {
       };
       queue.seq = command.seq;
       queue.commands = [...queue.commands, command].slice(-100);
-      const tmp = `${controlPath}.tmp`;
-      writeFileSync(tmp, JSON.stringify(queue));
-      renameSync(tmp, controlPath);
+      const wr = writeFileAtomicSync(controlPath, JSON.stringify(queue), { retries: 10, baseDelayMs: 50 });
+      if (!wr.ok) {
+        res.status(500).json({ ok: false, error: `falha ao enfileirar comando: ${wr.error}` });
+        return;
+      }
       res.json({ ok: true, command, note: "scanner aplica em <=3s e registra muse_command no journal" });
       return;
     }

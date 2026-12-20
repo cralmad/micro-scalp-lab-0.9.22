@@ -12,9 +12,9 @@
  */
 import {
   appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync,
-  renameSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { writeFileAtomicSync } from "../fs-atomic.js";
 import { MANUAL_SCHEMA_VERSION } from "./manual-core.js";
 
 export type DossierStatus =
@@ -151,9 +151,13 @@ export class Dossier {
 
   flush(): void {
     this.summary.updatedAt = new Date().toISOString();
-    const tmp = join(this.dir, "dossier.json.tmp");
-    writeFileSync(tmp, JSON.stringify(this.summary, null, 2));
-    renameSync(tmp, join(this.dir, "dossier.json"));
+    // EPERM transitório no Windows não derruba o poll: retry + degradação
+    // registrada no próprio resumo (próximo flush tenta de novo).
+    const r = writeFileAtomicSync(
+      join(this.dir, "dossier.json"), JSON.stringify(this.summary, null, 2),
+      { retries: 8, baseDelayMs: 50 });
+    if (!r.ok)
+      console.error(`[manual] dossier.json degradado (${this.summary.id}): ${r.error}`);
   }
 }
 

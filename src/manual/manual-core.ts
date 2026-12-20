@@ -323,6 +323,8 @@ export function applyTransferOut(
 
 export type ManualCommandName =
   | "add_opportunity"
+  /** Botão do dono: compra a 1ª compra agora, ignorando recuo/divergência. */
+  | "buy_now"
   | "sell_now"
   | "rebuy_manual"
   | "confirm_risk"

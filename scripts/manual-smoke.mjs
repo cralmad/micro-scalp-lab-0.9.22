@@ -16,6 +16,7 @@ import {
   divergencePct, executableRebuyCheck, firstBuyExecutableCheck, routeAlert,
 } from "../src/manual/manual-core.ts";
 import { runManual } from "../src/manual/runtime.ts";
+import { writeFileAtomicSync } from "../src/fs-atomic.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -53,6 +54,26 @@ const ra = routeAlert({ priceImpactPct: 1.51, monitoredLiquidityUsd: 37_336,
   routePools: [{ ammKey: "poolPequeno", label: "Meteora", inputMint: null, outputMint: null, percent: 100, liquidityUsd: 257 }] });
 assert.equal(ra.alert, true, "alerta impacto+rota pequena");
 assert.equal(ra.reasons.length, 2);
+
+// escrita atômica resiliente: EPERM transitório (Windows) e falha total
+{
+  const dir = mkdtempSync(join(tmpdir(), "atomic-smoke-"));
+  const target = join(dir, "state.json");
+  let calls = 0; const tmps = [];
+  const flaky = (from, to) => {
+    calls++; tmps.push(from);
+    if (calls <= 3) { const e = new Error("EPERM"); e.code = "EPERM"; throw e; }
+    writeFileSync(to, readFileSync(from));
+  };
+  const r1 = writeFileAtomicSync(target, "{\"ok\":1}", { retries: 6, baseDelayMs: 1, renameImpl: flaky, sleepImpl: () => {} });
+  assert.equal(r1.ok, true, "rename EPERM x3 depois sucesso");
+  assert.equal(r1.attempts, 4);
+  assert.ok(tmps.every((t) => t.includes(".tmp-")), "tmp único por escrita");
+  const always = () => { const e = new Error("EPERM"); e.code = "EPERM"; throw e; };
+  const r2 = writeFileAtomicSync(target, "x", { retries: 3, baseDelayMs: 1, renameImpl: always, sleepImpl: () => {} });
+  assert.equal(r2.ok, false, "falha persistente devolve erro sem lançar");
+  assert.equal(r2.code, "EPERM");
+}
 
 // ---------------------------------------------------------- fakes
 const dataDir = mkdtempSync(join(tmpdir(), "manual-smoke-"));
@@ -337,6 +358,33 @@ await waitFor("degradação de candles", () =>
   slotOf(I)?.dataDegradation?.candlesDegraded === true);
 send({ id: "sellI", command: "sell_now", slotId: idI });
 await waitFor("I vendido mesmo degradado", () => ackOf("sellI")?.status === "ok" && !slotOf(I));
+
+// ---- Comprar agora: ignora recuo e pause Muse; recusado fora do estado
+const L = M("L");
+prices.set(L, 1); execPrices.set(L, 1.05); // executável acima do topo: divergência recusaria a automática
+send({ id: "addL", command: "add_opportunity", params: {
+  mint: L, firstBuySol: 0.07, minProfitPct: 50, firstBuyDipPct: 50,
+  rebuySol: 0.05, rebuyCount: 1, rebuyDipMinPct: 2, rebuyDipMaxPct: 5, stopLossPct: 50 } });
+await waitFor("slot L aguardando recuo", () => slotOf(L)?.status === "aguardando_recuo_primeira_compra");
+const idL = slotOf(L).id;
+send({ id: "musePause3", command: "muse_pause_entries", reason: "smoke buy_now" });
+await waitFor("pause3 ack", () => ackOf("musePause3")?.status === "ok");
+await sleep(400);
+assert.equal(slotOf(L).position.buys, 0, "sem recuo, sem compra automática");
+send({ id: "buyNowL", command: "buy_now", slotId: idL });
+await waitFor("buy_now comprou sem recuo e pausado",
+  () => ackOf("buyNowL")?.status === "ok" && slotOf(L)?.position.buys === 1);
+assert.equal(slotOf(L).rebuyAutoRemaining, 1, "buy_now não consome recompra automática");
+assert.ok(readEvents(idL).some((e) => e.type === "decisao_compra" && e.kind === "primeira_compra_manual"),
+  "decisao_compra primeira_compra_manual no dossiê");
+assert.ok(readEvents(idL).some((e) => e.type === "comando_manual" && e.command === "buy_now"),
+  "comando buy_now no dossiê");
+send({ id: "buyNowL2", command: "buy_now", slotId: idL });
+await waitFor("buy_now recusado já comprado", () => ackOf("buyNowL2")?.status === "erro");
+send({ id: "museResume3", command: "muse_resume_entries" });
+await waitFor("resume3 ack", () => ackOf("museResume3")?.status === "ok");
+send({ id: "sellL", command: "sell_now", slotId: idL });
+await waitFor("L vendido", () => ackOf("sellL")?.status === "ok" && !slotOf(L));
 
 writeFileSync(join(dataDir, "stop-request.json"), "{}");
 await runtime;

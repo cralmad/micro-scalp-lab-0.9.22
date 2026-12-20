@@ -34,6 +34,10 @@ de coleta/aprendizado — não promete edge.
    rota de venda no quote pré-compra é recusado (impossibilidade de saída).
 4. Cada slot ocupado tem **Vender agora** e **Recompra** (modal com valor
    SOL), sempre com confirmação. Recompra manual não consome a automática.
+   Slot aguardando recuo da 1ª compra tem **Comprar agora (ignora recuo)**:
+   compra o valor da primeira compra imediatamente, independente do recuo,
+   da divergência executável e do pause da API Muse — ordem manual do
+   dono, registrada no dossiê como `primeira_compra_manual`.
 5. **Parar manual** para de monitorar e **não vende**; o dossiê fica aberto
    e retomável ao reiniciar o processo manual (ou via Apenas vender).
    Sem limite de tempo de exposição; drenagem detectada força saída.

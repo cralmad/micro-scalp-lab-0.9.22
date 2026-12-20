@@ -5,8 +5,9 @@
  * Parar = para de monitorar, NÃO vende; dossiê fica aberto e retomável.
  */
 import {
-  existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readFileSync, rmSync,
 } from "node:fs";
+import { writeFileAtomicSync } from "../fs-atomic.js";
 import { join } from "node:path";
 import {
   MANUAL_COMMAND_TTL_MS, MANUAL_MAX_SLOTS, absoluteRiskFlags, applyBuy,
@@ -317,6 +318,28 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     if (recentEvents.length > 300) recentEvents.splice(0, recentEvents.length - 300);
   }
 
+  // Escrita degradada (EPERM Windows etc.): nunca derruba o ciclo.
+  // Persistência é crítica (posição): retry insistente + erro visível.
+  let writeDegraded: { file: string; error: string; atMs: number; failures: number } | null = null;
+  let lastWriteWarnMs = 0;
+  function noteWriteResult(file: string, r: { ok: boolean; error?: string }) {
+    if (r.ok) {
+      if (writeDegraded?.file === file) writeDegraded = null;
+      return;
+    }
+    writeDegraded = {
+      file, error: r.error ?? "escrita falhou", atMs: Date.now(),
+      failures: (writeDegraded?.file === file ? writeDegraded.failures : 0) + 1,
+    };
+    if (Date.now() - lastWriteWarnMs > 30_000) {
+      lastWriteWarnMs = Date.now();
+      console.error(`[manual] escrita degradada em ${file}: ${writeDegraded.error} (posição segue em memória, próximo ciclo tenta de novo)`);
+      uiEvent("escrita_estado_degradada", null, `${file}: ${writeDegraded.error}`);
+      for (const s of slots.values())
+        try { dossierOf(s).event("escrita_estado_degradada", { file, error: writeDegraded.error, failures: writeDegraded.failures }); } catch {}
+    }
+  }
+
   function persist() {
     const payload = {
       version: 1, updatedAt: new Date().toISOString(),
@@ -324,9 +347,9 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       forwards, musePause, processedCommandIds: [...processedCommandIds].slice(-500),
       lastCommandSeq, transactions: transactions.slice(-200),
     };
-    const tmp = persistPath + ".tmp";
-    writeFileSync(tmp, JSON.stringify(payload));
-    renameSync(tmp, persistPath);
+    // Retry insistente: é a posição/custo-base que retoma após restart.
+    noteWriteResult("manual-state.json",
+      writeFileAtomicSync(persistPath, JSON.stringify(payload), { retries: 10, baseDelayMs: 50 }));
   }
 
   function serializeSlot(s: Slot): Record<string, unknown> {
@@ -367,10 +390,12 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       commandAcks: commandAcks.slice(-30),
       transactions: transactions.slice(-200),
       events: recentEvents.slice(-300),
+      writeDegraded,
     };
-    const tmp = statePath + ".tmp";
-    writeFileSync(tmp, JSON.stringify(payload));
-    renameSync(tmp, statePath);
+    // Falha aqui NÃO derruba o poll (EPERM Windows 2026-12-20): registra
+    // degradação e o próximo ciclo tenta de novo.
+    noteWriteResult("state.json",
+      writeFileAtomicSync(statePath, JSON.stringify(payload), { retries: 6, baseDelayMs: 25 }));
   }
 
   function uiSlot(s: Slot, now: number) {
@@ -592,7 +617,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
 
   // ------------------------------------------------------------ compra
   async function doBuy(
-    s: Slot, sol: number, kind: "primeira_compra" | "recompra_automatica" | "recompra_manual",
+    s: Slot, sol: number, kind: "primeira_compra" | "primeira_compra_manual" | "recompra_automatica" | "recompra_manual",
     trigger: Record<string, unknown>
   ): Promise<{ ok: boolean; error?: string; refusedDivergence?: boolean }> {
     const d = dossierOf(s);
@@ -621,7 +646,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     });
     // Gatilho executável (caso RUNES): recuo no pool sem recuo no preço
     // que realmente executa não compra neste ciclo, sem consumir tentativa.
-    if (quote?.ok && kind !== "recompra_manual") {
+    if (quote?.ok && kind !== "recompra_manual" && kind !== "primeira_compra_manual") {
       const check = kind === "primeira_compra"
         ? firstBuyExecutableCheck({
             executablePriceUsd: execPriceUsd, peakPriceUsd: s.peakPriceUsd,
@@ -1737,6 +1762,36 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         uiEvent("slot_cancelado", s, "");
         persist(); writeState(true);
         ack(cmd, "ok", "slot cancelado", s.id);
+        return;
+      }
+      case "buy_now": {
+        const s = cmd.slotId ? slots.get(cmd.slotId) : undefined;
+        if (!s) { ack(cmd, "erro", "slot não encontrado", cmd.slotId); return; }
+        if (s.params.sellOnly) { ack(cmd, "erro", "apenas vender: Comprar agora desabilitado", s.id); return; }
+        if (s.firstBuyDone || BigInt(s.position.tokensRaw) > 0n) {
+          ack(cmd, "erro", "primeira compra já executada: use Recompra", s.id);
+          return;
+        }
+        if (s.status === "aguardando_confirmacao_risco") {
+          ack(cmd, "erro", "confirme o risco no slot antes de comprar", s.id);
+          return;
+        }
+        if (s.busy) { ack(cmd, "erro", "slot ocupado executando outra operação", s.id); return; }
+        // Ordem manual do dono: ignora recuo, divergência e pause Muse.
+        const dip = s.peakPriceUsd && s.lastPriceUsd
+          ? (1 - s.lastPriceUsd / s.peakPriceUsd) * 100 : null;
+        dossierOf(s).event("comando_manual", {
+          command: "buy_now", commandId: cmd.id, sol: s.params.firstBuySol,
+          dipFromPeakPct: dip, requestedDipPct: s.params.firstBuyDipPct,
+          priceUsd: s.lastPriceUsd, entriesPausedByMuse: entriesPaused(),
+        });
+        const r = await doBuy(s, s.params.firstBuySol!, "primeira_compra_manual", {
+          commandId: cmd.id, manualOverride: true,
+          dipFromPeakPct: dip, requestedDipPct: s.params.firstBuyDipPct,
+          peakPriceUsd: s.peakPriceUsd, priceUsd: s.lastPriceUsd,
+        });
+        ack(cmd, r.ok ? "ok" : "erro",
+          r.ok ? `primeira compra manual de ${s.params.firstBuySol} SOL executada (recuo ignorado)` : r.error, s.id);
         return;
       }
       case "sell_now": {
