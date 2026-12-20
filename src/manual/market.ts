@@ -8,7 +8,10 @@
  */
 import { fetchWithTimeout } from "../market/http-retry.js";
 import { WSOL_MINT } from "../market/resolve-pool.js";
-import { candlesFromGecko, lastSwapFromGecko } from "../scanner/shadow-core.js";
+import {
+  candlesFromGecko, candlesMatchSpot, lastSwapFromGecko, pickCandleSide,
+  type CandleSide, type CandleSidePick,
+} from "../scanner/shadow-core.js";
 import { fetchJupiterQuoteFull } from "../execution/jupiter-build.js";
 import { getMintBalanceRaw, fetchTxDeltas } from "../execution/sender.js";
 import { Connection } from "@solana/web3.js";
@@ -254,13 +257,51 @@ export async function pollPool(pool: string, mint: string): Promise<PoolPoll> {
   };
 }
 
-export async function fetchCandles(pool: string): Promise<Candle1m[]> {
+export type CandlesResult = CandleSidePick;
+
+/** Lado Gecko já validado por pool: evita refetch duplo a cada poll. */
+const candleSideByPool = new Map<string, CandleSide>();
+
+async function fetchCandlesSide(pool: string, side: CandleSide): Promise<Candle1m[]> {
   const res = await fetchWithTimeout(
-    `${GT}/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=30&currency=usd`,
+    `${GT}/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=30&currency=usd&token=${side}`,
     { headers: { accept: "application/json" } }
   );
   if (!res.ok) throw new Error(`Gecko ohlcv HTTP ${res.status}`);
   return candlesFromGecko(await res.json());
+}
+
+/**
+ * Candles 1m do mint monitorado. O Gecko devolve por padrão o preço USD
+ * do base do pool na visão dele; quando o mint é o quote lá (ex.: pool
+ * ETHCH/WETH com base=WETH), a série vem no preço do outro token e era
+ * descartada como invertida. Com spot conhecido e magnitude fora da
+ * tolerância, busca `token=quote` e só aceita se validar contra o spot;
+ * nenhum lado validando devolve valid:false p/ degradação explícita.
+ */
+export async function fetchCandles(
+  pool: string,
+  spotUsd?: number | null
+): Promise<CandlesResult> {
+  const knownSide = candleSideByPool.get(pool);
+  if (knownSide === "quote") {
+    const candles = await fetchCandlesSide(pool, "quote");
+    if (candlesMatchSpot(candles, spotUsd) || !(spotUsd != null && spotUsd > 0)) {
+      return {
+        candles, side: "quote", normalized: true, valid: true,
+        ratioBase: null,
+        ratio: candles.length && spotUsd ? candles[candles.length - 1]!.close / spotUsd : null,
+      };
+    }
+    candleSideByPool.delete(pool); // lado mudou na fonte: redescobrir
+  }
+  const base = await fetchCandlesSide(pool, "base");
+  const first = pickCandleSide(base, null, spotUsd);
+  if (first.valid) return first;
+  const quote = await fetchCandlesSide(pool, "quote");
+  const pick = pickCandleSide(base, quote, spotUsd);
+  if (pick.valid && pick.side === "quote") candleSideByPool.set(pool, "quote");
+  return pick;
 }
 
 export async function fetchLastSwap(pool: string, mint: string) {

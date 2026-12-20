@@ -219,6 +219,8 @@ interface Slot {
   } | null;
   lastRiskMaterial?: Record<string, unknown> | null;
   riskRefreshInFlight?: boolean;
+  /** Último evento de candle já registrado (normalizado/invertido): dedup. */
+  candleEventKey?: string | null;
   /**
    * Compra live sem confirmação on-chain da quantidade (deltas e leitura
    * de saldo falharam): posição está pelo quote e o próximo poll de
@@ -1181,13 +1183,52 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
   async function refreshCandles(s: Slot, flow: market.PoolPoll["flow"]) {
     s.lastCandleAtMs = Date.now();
     try {
-      const candles = await deps.fetchCandles(s.pool);
-      if (candles.length && s.lastPriceUsd) {
-        const ratio = candles[candles.length - 1]!.close / s.lastPriceUsd;
-        if (!(ratio > 0.2 && ratio < 5)) {
-          dossierOf(s).event("candle_pool_invertido", { ratio, candles: candles.length });
-          return;
+      const fetched = await deps.fetchCandles(s.pool, s.lastPriceUsd);
+      // Compat: fake antigo devolvendo array puro = lado base sem validar.
+      const pick = Array.isArray(fetched)
+        ? { candles: fetched, side: "base" as const, normalized: false, valid: true, ratioBase: null, ratio: null }
+        : fetched;
+      const candles = pick.candles;
+      if (!pick.valid) {
+        // Nenhum lado do pool bate com o spot do mint: degradação
+        // explícita (evento uma vez, não a cada poll — caso ETHCH
+        // repetiu 8x), features cegas, gatilhos de quote seguem.
+        const key = `invertido:${s.pool}`;
+        if (s.candleEventKey !== key) {
+          s.candleEventKey = key;
+          dossierOf(s).event("candle_pool_invertido", {
+            ratio: pick.ratioBase, ratioQuote: pick.ratio,
+            candles: candles.length, pool: s.pool, quoteSymbol: s.quoteSymbol,
+            note: "nenhum lado (base/quote) valida contra o spot do mint",
+          });
         }
+        const cause = `candles do pool não validam contra o spot (ratio base ${pick.ratioBase?.toExponential(2) ?? "?"})`;
+        if (!s.dataDegradation?.candlesDegraded) {
+          s.dataDegradation = { candlesDegraded: true, sinceMs: Date.now(), cause, candles: candles.length };
+          dossierOf(s).event("degradacao_dados_candles", {
+            candles: candles.length, cause, quoteSymbol: s.quoteSymbol,
+            pool: s.pool, exposed: BigInt(s.position.tokensRaw) > 0n,
+            note: "features/contrafactual degradados; gatilhos de quote (lucro/SL/recuo executável) seguem ativos",
+          });
+          uiEvent("degradacao_dados_candles", s, cause);
+        } else {
+          s.dataDegradation.candles = candles.length;
+          s.dataDegradation.cause = cause;
+        }
+        throw new Error(cause);
+      }
+      if (pick.normalized) {
+        const key = `normalizado:${s.pool}:${pick.side}`;
+        if (s.candleEventKey !== key) {
+          s.candleEventKey = key;
+          dossierOf(s).event("candles_normalizados_lado_quote", {
+            pool: s.pool, quoteSymbol: s.quoteSymbol, side: pick.side,
+            ratioBase: pick.ratioBase, ratio: pick.ratio, candles: candles.length,
+            note: "mint é o quote do pool na fonte Gecko; candles buscados com token=quote e validados contra o spot",
+          });
+        }
+      } else if (s.candleEventKey?.startsWith("invertido:")) {
+        s.candleEventKey = null;
       }
       s.verdict = evaluateOpportunity(candles, flow, oppCfg);
       s.verdictAtMs = Date.now();
@@ -1225,6 +1266,11 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         lastCandles: candles.slice(-15),
       });
     } catch (err) {
+      // Invertido sem lado válido já registrou degradação acima; não
+      // duplicar como falha de fetch a cada poll.
+      if (String(err).includes("candles do pool não validam")) {
+        // segue p/ último swap abaixo
+      } else {
       const cause = `fetch de candles falhou: ${String(err)}`;
       if (!s.dataDegradation?.candlesDegraded) {
         s.dataDegradation = { candlesDegraded: true, sinceMs: Date.now(), cause, candles: null };
@@ -1236,6 +1282,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         uiEvent("degradacao_dados_candles", s, cause);
       }
       dossierOf(s).event("candles_falhou", { error: String(err) });
+      }
     }
     try {
       const swap = await deps.fetchLastSwap(s.pool, s.mint);

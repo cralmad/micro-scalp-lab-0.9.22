@@ -22,7 +22,10 @@ import {
   ataClosePnlAdjustmentSol,
   resolveSignalProfile,
   fluxoExitReason,
+  pickCandleSide,
+  candlesMatchSpot,
 } from "../src/scanner/shadow-core.ts";
+import { evaluateOpportunity } from "../src/signals/opportunity.ts";
 
 const now = 1_700_000_000_000;
 const pair = (over = {}) => ({
@@ -160,6 +163,49 @@ const swap = lastSwapFromGecko(
 assert.equal(swap.priceUsd, 0.003);
 assert.equal(swap.kind, "buy");
 assert.equal(swap.txHash, "sig123");
+
+// Candles invertidos estilo ETHCH/WETH (2026-12-20): base do Gecko é o
+// WETH (~US$1.536), mint é o quote (~US$0,0002 em queda). Normalização =
+// lado quote validado contra o spot; tendência do token negativa.
+{
+  const spot = 0.00016;
+  const baseWeth = Array.from({ length: 20 }, (_, i) => {
+    const c = 1536 + i * 0.5; // ETH subindo de leve
+    return { ts: 1700000000 + i * 60, open: c, high: c * 1.001, low: c * 0.999, close: c, volumeUsd: 3000 };
+  });
+  const quoteEthch = Array.from({ length: 20 }, (_, i) => {
+    const c = 0.0002 * (1 - i * 0.02); // ETHCH caindo 2%/min
+    return { ts: 1700000000 + i * 60, open: c * 1.01, high: c * 1.015, low: c * 0.995, close: c, volumeUsd: 3000 };
+  });
+  assert.equal(candlesMatchSpot(baseWeth, spot), false, "base WETH não bate com spot ETHCH");
+  const pick = pickCandleSide(baseWeth, quoteEthch, spot);
+  assert.equal(pick.valid, true);
+  assert.equal(pick.side, "quote");
+  assert.equal(pick.normalized, true);
+  assert.ok(pick.ratioBase > 1e6, "ratio base ~milhões registrado");
+  const verdict = evaluateOpportunity(pick.candles, {
+    volumeM5Usd: 15000, volumeH1Usd: 100000, buysM5: 200, sellsM5: 150,
+    buysH1: 1000, sellsH1: 800, priceChangeM5Pct: -9, priceChangeH1Pct: -20,
+    liquidityUsd: 32000,
+  }, {
+    minVol10Usd: 15000, minTrend10Pct: -5, minDipPct: 5, maxDipPct: 45,
+    minScore: 60, strongScore: 75, minBurstVolAccel: 0.8,
+    minBurstBuyPressure: 0.55, weakBurstMinScore: 65,
+    requireVolAccelBurst: true, v2: true, minAmplitudePct: 4,
+    minMicroDipPct: 12, maxMicroDipPct: 35, maxPosInRange: 0.6,
+  });
+  assert.ok(verdict.metrics.trend5Pct < 0, "queda do token = tendência negativa");
+  assert.ok(verdict.metrics.trend15Pct < 0, "tendência 15m negativa");
+  // Nenhum lado valida: inválido p/ degradação, nunca avalia o outro token.
+  const bad = pickCandleSide(baseWeth, baseWeth, spot);
+  assert.equal(bad.valid, false, "sem lado válido degrada");
+  // Base normal (mint é base) segue sem normalização.
+  const okBase = pickCandleSide(quoteEthch, null, spot);
+  assert.equal(okBase.valid, true);
+  assert.equal(okBase.normalized, false);
+  // Sem spot não julga: aceita base (comportamento anterior).
+  assert.equal(pickCandleSide(baseWeth, null, null).valid, true);
+}
 
 // Discovery Gecko (trending/pools): quote SOL, filtros, mint do included.
 const geckoCands = candidatesFromGeckoPools(

@@ -160,10 +160,30 @@ const deps = {
     flow: candidate(mint).flow, symbol: "T" + mint[0], quoteSymbol: "SOL",
     source: "dex", fetchedAtMs: Date.now(),
   }),
-  fetchCandles: async (pool) => pool.includes("JJJJ") ? [] : Array.from({ length: 15 }, (_, i) => {
-    const c = 1 + i * 0.001;
-    return { ts: Math.floor(Date.now() / 1000) - (15 - i) * 60, open: c, high: c * 1.01, low: c * 0.99, close: c, volumeUsd: 3000 };
-  }),
+  fetchCandles: async (pool) => {
+    if (pool.includes("JJJJ")) return [];
+    // R = pool quote não-SOL estilo ETHCH/WETH: normalizado lado quote,
+    // token caindo 2%/min (tendência negativa nas features).
+    if (pool.includes("RRRR")) return {
+      candles: Array.from({ length: 20 }, (_, i) => {
+        const c = 0.0002 * (1 - i * 0.02);
+        return { ts: Math.floor(Date.now() / 1000) - (15 - i) * 60, open: c * 1.01, high: c * 1.015, low: c * 0.995, close: c, volumeUsd: 3000 };
+      }),
+      side: "quote", normalized: true, valid: true, ratioBase: 7_500_000, ratio: 0.9,
+    };
+    // S = nenhum lado valida: degradação explícita, gatilhos seguem.
+    if (pool.includes("XXXX")) return {
+      candles: Array.from({ length: 15 }, (_, i) => {
+        const c = 1536 + i;
+        return { ts: Math.floor(Date.now() / 1000) - (15 - i) * 60, open: c, high: c, low: c, close: c, volumeUsd: 3000 };
+      }),
+      side: "base", normalized: false, valid: false, ratioBase: 7_500_000, ratio: 7_400_000,
+    };
+    return Array.from({ length: 15 }, (_, i) => {
+      const c = 1 + i * 0.001;
+      return { ts: Math.floor(Date.now() / 1000) - (15 - i) * 60, open: c, high: c * 1.01, low: c * 0.99, close: c, volumeUsd: 3000 };
+    });
+  },
   fetchLastSwap: async () => null,
   fetchJupiterAudit: async (mint) => ({
     available: true, isSus: mint === M("D"), organicScore: 50,
@@ -418,6 +438,47 @@ await waitFor("degradação de candles", () =>
   slotOf(I)?.dataDegradation?.candlesDegraded === true);
 send({ id: "sellI", command: "sell_now", slotId: idI });
 await waitFor("I vendido mesmo degradado", () => ackOf("sellI")?.status === "ok" && !slotOf(I));
+
+// ---- candles normalizados lado quote (ETHCH/WETH): features + evento 1x
+const R = M("R");
+prices.set(R, 0.00016); execPrices.set(R, 0.00016);
+send({ id: "addR", command: "add_opportunity", params: {
+  mint: R, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0, stopLossPct: 50 } });
+await waitFor("R em posição", () => slotOf(R)?.position.buys === 1);
+const idR = slotOf(R).id;
+await waitFor("R candles normalizados", () =>
+  readEvents(idR).some((e) => e.type === "candles_normalizados_lado_quote") &&
+  readEvents(idR).some((e) => e.type === "candles_verdict"));
+assert.equal(
+  readEvents(idR).filter((e) => e.type === "candles_normalizados_lado_quote").length, 1,
+  "evento de normalização uma vez só");
+assert.equal(readEvents(idR).some((e) => e.type === "candle_pool_invertido"), false,
+  "normalizado não registra invertido");
+const verdictR = readEvents(idR).find((e) => e.type === "candles_verdict").verdict;
+assert.ok(verdictR.metrics.trend5Pct < 0, "queda do token = tendência negativa");
+await waitFor("R contrafactual calculado", () => {
+  const cf = readDossier(idR).discoveryCounterfactual;
+  return cf && cf.metrics && !cf.fails.includes("sem_candles");
+});
+send({ id: "sellR", command: "sell_now", slotId: idR });
+await waitFor("R vendido", () => ackOf("sellR")?.status === "ok" && !slotOf(R));
+
+// ---- nenhum lado valida: degrada sem derrubar gatilho de saída
+const SX = M("X");
+prices.set(SX, 0.0002); execPrices.set(SX, 0.0002);
+send({ id: "addSX", command: "add_opportunity", params: {
+  mint: SX, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0, stopLossPct: 50 } });
+await waitFor("S em posição", () => slotOf(SX)?.position.buys === 1);
+const idSX = slotOf(SX).id;
+await waitFor("S degradação invertido", () =>
+  readEvents(idSX).some((e) => e.type === "candle_pool_invertido") &&
+  slotOf(SX)?.dataDegradation?.candlesDegraded === true);
+assert.equal(
+  readEvents(idSX).filter((e) => e.type === "candle_pool_invertido").length, 1,
+  "invertido uma vez só, não a cada poll");
+send({ id: "sellSX", command: "sell_now", slotId: idSX });
+await waitFor("S vendido mesmo sem candles válidos",
+  () => ackOf("sellSX")?.status === "ok" && !slotOf(SX));
 
 // ---- Comprar agora: ignora recuo e pause Muse; recusado fora do estado
 const L = M("L");

@@ -50,6 +50,10 @@ export interface WatchToken extends Candidate {
   lastGateAtMs: number;
   cooldownUntilMs: number;
   signals: number;
+  /** Lado do pool no Gecko que devolve candles do mint (base/quote). */
+  candleSide?: CandleSide;
+  /** candle_pool_invertido já journalado (não repetir a cada poll). */
+  candleInvertidoJournaled?: boolean;
 }
 
 /** Score barato (só DexScreener) p/ ranking do reservatório/watchlist. */
@@ -532,6 +536,80 @@ export function candlesFromGecko(body: unknown): Candle1m[] {
     if (c.ts > 0 && c.close > 0) candles.push(c);
   }
   return candles.sort((a, b) => a.ts - b.ts);
+}
+
+/**
+ * Lado do pool na fonte Gecko. O OHLCV sem `token=` devolve o preço USD
+ * do BASE do pool na visão do Gecko — que nem sempre é o mint monitorado:
+ * no pool Raydium ETHCH/WETH (2026-12-20) o base do Gecko é o WETH, então
+ * os candles vinham a ~US$1.536 (preço do ETH) contra spot do ETHCH de
+ * ~US$0,0002, ratio ~7,5 milhões, e tudo era descartado como invertido.
+ * Inverter essa série (1/close) NÃO normaliza: fabrica um preço que não é
+ * o do mint e inverte o sinal da tendência. A normalização correta é
+ * buscar o outro lado (`token=quote`) e validar a magnitude contra o
+ * spot conhecido do mint antes de aceitar.
+ */
+export type CandleSide = "base" | "quote";
+
+export interface CandleSidePick {
+  candles: Candle1m[];
+  side: CandleSide;
+  /** true quando o lado aceito não é o base (houve normalização). */
+  normalized: boolean;
+  /** false = nenhum lado bate com o spot: degradar, não avaliar. */
+  valid: boolean;
+  ratioBase: number | null;
+  ratio: number | null;
+}
+
+/** close do último candle ÷ spot do mint; null sem dado p/ julgar. */
+export function candleSpotRatio(
+  candles: Candle1m[],
+  spotUsd: number | null | undefined
+): number | null {
+  const last = candles[candles.length - 1];
+  if (!last || !(spotUsd != null && spotUsd > 0) || !(last.close > 0)) return null;
+  return last.close / spotUsd;
+}
+
+/** Magnitude plausível p/ ser o mesmo ativo (tolera feed atrasado). */
+export function candlesMatchSpot(
+  candles: Candle1m[],
+  spotUsd: number | null | undefined
+): boolean {
+  const ratio = candleSpotRatio(candles, spotUsd);
+  return ratio != null && ratio > 0.2 && ratio < 5;
+}
+
+/**
+ * Escolhe o lado cujos candles batem com o spot do mint. Sem spot
+ * conhecido não há como julgar: aceita o base (comportamento anterior).
+ * Com spot e base fora de magnitude, só aceita o quote se ele validar;
+ * nenhum validando = valid:false (caller degrada explicitamente).
+ */
+export function pickCandleSide(
+  baseCandles: Candle1m[],
+  quoteCandles: Candle1m[] | null,
+  spotUsd: number | null | undefined
+): CandleSidePick {
+  const ratioBase = candleSpotRatio(baseCandles, spotUsd);
+  if (ratioBase == null || (ratioBase > 0.2 && ratioBase < 5)) {
+    return {
+      candles: baseCandles, side: "base", normalized: false,
+      valid: true, ratioBase, ratio: ratioBase,
+    };
+  }
+  if (quoteCandles && candlesMatchSpot(quoteCandles, spotUsd)) {
+    return {
+      candles: quoteCandles, side: "quote", normalized: true,
+      valid: true, ratioBase, ratio: candleSpotRatio(quoteCandles, spotUsd),
+    };
+  }
+  return {
+    candles: baseCandles, side: "base", normalized: false,
+    valid: false, ratioBase,
+    ratio: quoteCandles ? candleSpotRatio(quoteCandles, spotUsd) : ratioBase,
+  };
 }
 
 /** Último swap real do pool a partir do payload GeckoTerminal /trades. */

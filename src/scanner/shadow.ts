@@ -26,6 +26,8 @@ import {
   candidatesFromDexPairs,
   candidatesFromGeckoPools,
   candlesFromGecko,
+  candlesMatchSpot,
+  pickCandleSide,
   classifyWatchState,
   evictionReason,
   rentEstSolForMint,
@@ -1668,24 +1670,56 @@ export async function runScannerShadow(
     token.nextCandleAtMs = nowMs + (
       token.state === "HOT" || token.cheapScore >= 75 ? cfg.hotCandleMs
       : token.cheapScore >= 65 ? 90_000 : cfg.candleMs);
-    const body = await fetchJson(
-      `${GT}/networks/solana/pools/${token.pool}/ohlcv/minute?aggregate=1&limit=30&currency=usd`,
-      geckoBudget,
-      "gecko/ohlcv",
-      1
-    );
-    if (!body) return;
-    const candles = candlesFromGecko(body);
-    if (candles.length === 0) return;
-    // Pool invertido (base=SOL): close destoa ordens de magnitude do mid.
-    const last = candles[candles.length - 1]!;
-    const ratio = last.close / token.priceUsd;
-    if (!(ratio > 0.2 && ratio < 5)) {
-      journal("candle_pool_invertido", {
-        symbol: token.symbol, mint: token.mint, ratio,
-      });
+    const fetchSide = async (side: "base" | "quote") => {
+      const body = await fetchJson(
+        `${GT}/networks/solana/pools/${token.pool}/ohlcv/minute?aggregate=1&limit=30&currency=usd&token=${side}`,
+        geckoBudget,
+        "gecko/ohlcv",
+        1
+      );
+      return body ? candlesFromGecko(body) : null;
+    };
+    // Mint pode ser o quote do pool na visão do Gecko (ex.: ETHCH/WETH
+    // com base=WETH): o OHLCV padrão vem no preço do outro token. Lado
+    // já validado fica cacheado no token; magnitude fora da tolerância
+    // busca o outro lado e só aceita validando contra o spot.
+    let pick;
+    if (token.candleSide === "quote") {
+      const quote = await fetchSide("quote");
+      if (!quote || quote.length === 0) return;
+      pick = candlesMatchSpot(quote, token.priceUsd)
+        ? { candles: quote, side: "quote" as const, normalized: true, valid: true, ratioBase: null, ratio: null }
+        : null;
+      if (!pick) token.candleSide = undefined; // lado mudou: redescobrir
+    }
+    if (!pick) {
+      const base = await fetchSide("base");
+      if (!base || base.length === 0) return;
+      pick = pickCandleSide(base, null, token.priceUsd);
+      if (!pick.valid) {
+        const quote = await fetchSide("quote");
+        pick = pickCandleSide(base, quote, token.priceUsd);
+        if (pick.valid && pick.side === "quote") {
+          token.candleSide = "quote";
+          journal("candles_normalizados_lado_quote", {
+            symbol: token.symbol, mint: token.mint, pool: token.pool,
+            ratioBase: pick.ratioBase, ratio: pick.ratio,
+          });
+        }
+      }
+    }
+    if (!pick.valid) {
+      if (!token.candleInvertidoJournaled) {
+        token.candleInvertidoJournaled = true;
+        journal("candle_pool_invertido", {
+          symbol: token.symbol, mint: token.mint,
+          ratio: pick.ratioBase, ratioQuote: pick.ratio,
+        });
+      }
       return;
     }
+    token.candleInvertidoJournaled = false;
+    const candles = pick.candles;
     token.candles = candles;
     token.lastCandleFetchAtMs = Date.now();
     const verdict = evaluateOpportunity(candles, token.flow, cfg.opportunity);

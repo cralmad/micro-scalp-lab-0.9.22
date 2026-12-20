@@ -7,32 +7,58 @@ import { appConfig } from "../config.js";
 import type { MarketTick } from "../types.js";
 import type { Candle1m, DexFlowStats } from "../signals/opportunity.js";
 import { fetchWithTimeout } from "./http-retry.js";
+import {
+  candlesFromGecko, candlesMatchSpot, pickCandleSide, type CandleSide,
+} from "../scanner/shadow-core.js";
 
 const GT = "https://api.geckoterminal.com/api/v2";
 const cache = new Map<string, { at: number; candles: Candle1m[] }>();
+const sideByPool = new Map<string, CandleSide>();
 const CACHE_MS = 8_000;
 
-export async function fetchCandles1m(pool: string): Promise<Candle1m[]> {
-  const key = pool.trim();
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.candles;
-  const url = `${GT}/networks/solana/pools/${key}/ohlcv/minute?aggregate=1&limit=30&currency=usd`;
+async function fetchCandlesSide(pool: string, side: CandleSide): Promise<Candle1m[]> {
+  const url = `${GT}/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=30&currency=usd&token=${side}`;
   const res = await fetchWithTimeout(url, {
     headers: { accept: "application/json;version=20230302" },
   });
   if (!res.ok) throw new Error(`GeckoTerminal OHLCV HTTP ${res.status}`);
-  const body = (await res.json()) as {
-    data?: { attributes?: { ohlcv_list?: number[][] } };
-  };
-  const list = body.data?.attributes?.ohlcv_list ?? [];
-  const candles: Candle1m[] = list
-    .filter((r) => Array.isArray(r) && r.length >= 6)
-    .map((r) => ({
-      ts: Number(r[0]), open: Number(r[1]), high: Number(r[2]),
-      low: Number(r[3]), close: Number(r[4]), volumeUsd: Number(r[5]),
-    }))
-    .filter((c) => c.ts > 0 && c.close > 0)
-    .sort((a, b) => a.ts - b.ts);
+  return candlesFromGecko(await res.json());
+}
+
+export async function fetchCandles1m(
+  pool: string,
+  spotUsd?: number | null
+): Promise<Candle1m[]> {
+  const key = pool.trim();
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.candles;
+  // Mint pode ser o quote do pool no Gecko (base=WETH/SOL): a série
+  // padrão vem no preço do outro token. Com spot, valida magnitude e
+  // normaliza buscando token=quote; lado validado fica cacheado.
+  let candles: Candle1m[];
+  if (sideByPool.get(key) === "quote") {
+    candles = await fetchCandlesSide(key, "quote");
+    if (!candlesMatchSpot(candles, spotUsd) && spotUsd != null && spotUsd > 0) {
+      sideByPool.delete(key);
+      candles = await fetchCandlesSide(key, "base");
+      const pick = pickCandleSide(candles, null, spotUsd);
+      if (!pick.valid) {
+        const quote = await fetchCandlesSide(key, "quote");
+        const repick = pickCandleSide(candles, quote, spotUsd);
+        if (repick.valid && repick.side === "quote") sideByPool.set(key, "quote");
+        candles = repick.candles;
+      }
+    }
+  } else {
+    candles = await fetchCandlesSide(key, "base");
+    const pick = pickCandleSide(candles, null, spotUsd);
+    if (!pick.valid) {
+      const quote = await fetchCandlesSide(key, "quote");
+      const repick = pickCandleSide(candles, quote, spotUsd);
+      if (repick.valid && repick.side === "quote") sideByPool.set(key, "quote");
+      candles = repick.candles;
+    }
+  }
   cache.set(key, { at: Date.now(), candles });
   return candles;
 }
@@ -52,15 +78,16 @@ export function flowFromTick(tick: MarketTick): DexFlowStats {
 }
 
 /**
- * Candles do pool + sanidade vs mid: se o pool estiver invertido (base=SOL),
- * o close destoa ordens de magnitude do mid → snapshot inválido (não compra).
+ * Candles do pool + sanidade vs mid: mint como quote no Gecko é
+ * normalizado via token=quote validado contra o spot; nenhum lado
+ * validando → snapshot inválido (não compra).
  */
 export async function fetchOpportunityCandles(
   tick: MarketTick
 ): Promise<Candle1m[]> {
   const pool = (tick.pairAddress || appConfig.poolAddress || "").trim();
   if (!pool) throw new Error("opp: pool desconhecido (sem POOL_ADDRESS/pair)");
-  const candles = await fetchCandles1m(pool);
+  const candles = await fetchCandles1m(pool, tick.priceUsd);
   const last = candles[candles.length - 1];
   if (last && tick.priceUsd > 0) {
     const ratio = last.close / tick.priceUsd;

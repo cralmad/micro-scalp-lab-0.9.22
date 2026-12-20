@@ -153,6 +153,16 @@ monitorado, fill só 0,56% abaixo do anterior; venda com preço implícito
   `degradacao_dados_candles` e campo `dataDegradation` no state/UI, sem
   derrubar posição nem os gatilhos de quote; recuperação gera
   `dados_candles_recuperados`.
+- **Candles de pool quote não-SOL**: o OHLCV do Gecko devolve por padrão
+  o preço USD do base do pool na visão dele; quando o mint é o quote lá
+  (ex.: ETHCH/WETH com base=WETH), a série vem no preço do outro token.
+  A coleta valida a magnitude contra o spot do mint e, fora da
+  tolerância, busca `token=quote` e só aceita validando contra o spot
+  (evento único `candles_normalizados_lado_quote`; lado cacheado por
+  pool). Nenhum lado validando = `candle_pool_invertido` uma vez +
+  degradação explícita, sem repetir a cada poll. Vale manual, scanner
+  automático e opportunity-feed. Inverter a série USD do outro token
+  (1/close) não é normalização: fabrica preço e inverte a tendência.
 
 Correção pós-primeiro live real (FROGBOY 2026-12-20: recebido on-chain
 5.759.299.099 raw vs quote 5.701.826.572, +1,008%; a feature vendeu o
