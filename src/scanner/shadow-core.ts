@@ -519,6 +519,7 @@ export function lastSwapFromGecko(
     volumeUsd: number;
     txHash: string | null;
   } | null = null;
+  const swaps: { tsMs: number; volumeUsd: number }[] = [];
   for (const t of data) {
     const a = t.attributes ?? {};
     const fromMint = a["from_token_address"] === mint;
@@ -527,6 +528,7 @@ export function lastSwapFromGecko(
     );
     const tsMs = Date.parse(String(a["block_timestamp"] ?? ""));
     if (!(priceUsd > 0) || !Number.isFinite(tsMs)) continue;
+    swaps.push({ tsMs, volumeUsd: parseFloat(String(a["volume_in_usd"])) || 0 });
     if (!best || tsMs > best.tsMs) {
       best = {
         tsMs,
@@ -536,6 +538,14 @@ export function lastSwapFromGecko(
         txHash: a["tx_hash"] ? String(a["tx_hash"]) : null,
       };
     }
+  }
+  if (best) {
+    // Volume do gate = agregado 60s, não o último swap: em pool micro
+    // o último swap <US$50 é normal e rejeitou 17/18 gates na rodada
+    // 2026-12-19 21:45 BRT. Preço/idade seguem do swap mais recente.
+    best.volumeUsd = swaps
+      .filter((s) => best!.tsMs - s.tsMs <= 60_000)
+      .reduce((sum, s) => sum + s.volumeUsd, 0);
   }
   return best;
 }

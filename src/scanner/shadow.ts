@@ -564,7 +564,20 @@ export async function runScannerShadow(
     if (removed) fillSlots(nowMs, "reposicao");
   }
 
+  // Majors/stablecoins/liquidez gigante não são micro-scalp: fonte
+  // Jupiter top organic/traded encheu a watchlist de SOL/USDC/WBTC/
+  // jellyjelly/GIGA/Pnut e expulsou oportunidade real (copy score
+  // 79,5 fora, rodada 2026-12-19 21:45 BRT).
+  const MAJOR_MINTS = new Set([
+    "So11111111111111111111111111111111111111112", // SOL
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
+    "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh", // WBTC
+    "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij", // cbBTC
+  ]);
   function mergeCandidate(c: Candidate, nowMs: number): void {
+    if (!reservoir.has(c.mint) && !watch.has(c.mint) &&
+        (MAJOR_MINTS.has(c.mint) || c.liquidityUsd > 750_000)) return;
     const prev = reservoir.get(c.mint);
     reservoir.set(c.mint, {
       ...c,
@@ -869,7 +882,10 @@ export async function runScannerShadow(
       decisionPriceUsd: token.priceUsd,
       swap,
       nowMs: Date.now(),
-      maxDivergencePct: janelaGate ? 6 : undefined,
+      // Fallback quote não ganha divergência larga: quote inflado vs
+      // feed foi a entrada OPCAT −5,5% em 22s (2026-12-19). Só swap
+      // real prova que o feed ficou para trás.
+      maxDivergencePct: janelaGate && swap?.txHash !== "jupiter_quote_fallback" ? 6 : undefined,
     });
     if (!gate.pass || !swap) {
       summary.gateRejects[gate.reason] =

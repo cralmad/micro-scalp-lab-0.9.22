@@ -57,6 +57,20 @@ async function tick(){
       <td>$${fmt(t.liquidityUsd,0)}</td><td>$${fmt(t.flow?.volumeM5Usd,0)}</td><td>${fmt(t.cheapScore,0)}</td>
       <td>${t.verdict?(t.verdict.pass?"PASS "+esc(t.verdict.profile||""):"— "+esc((t.verdict.fails||[]).slice(0,2).join(", "))):"sem candle"}</td>
       <td class="mono">${esc(t.mint)}</td></tr>`).join("");
+    const tradeEvents=(s.events||[]).filter(e=>["live_buy","live_sell","slot_occupied","slot_released","live_sell_abandonada_pnl"].includes(e.event));
+    $("trades").innerHTML=tradeEvents.length?tradeEvents.slice().reverse().map(e=>{
+      const tipo=e.event==="live_buy"?"COMPRA":e.event==="live_sell"?"VENDA":e.event==="slot_occupied"?"ENTRADA":e.event==="slot_released"?"SAÍDA":"ABANDONADA";
+      const pnlSol=e.pnlRealSol??e.pnlSimSol??e.lossSol;
+      const preco=e.entryPriceUsd??e.gatePriceUsd;
+      return `<tr><td>${new Date(e.ts).toLocaleTimeString("pt-BR")}</td>
+      <td><strong>${esc(e.symbol||"")}</strong><br><span class="mono">${esc(e.mint||"")}</span></td>
+      <td>${tipo}${e.dryRun?" (dry)":""}${e.profile?"<br>"+esc(e.profile):""}</td>
+      <td>${e.lotSol!=null?fmt(e.lotSol,3)+" SOL":"—"}</td>
+      <td>${preco!=null?"$"+fmt(preco,8):"—"}</td>
+      <td>${e.pnlPct!=null?`<strong class="${cls(e.pnlPct)}">${fmt(e.pnlPct)}%</strong><br>`:""}${pnlSol!=null?`<span class="${cls(pnlSol)}">${fmt(pnlSol,6)} SOL</span>`:"—"}</td>
+      <td>${esc(e.reason||"")}${e.riskTier?"<br>risco "+esc(e.riskTier):""}</td>
+      <td class="mono">${e.signature?`<a href="https://solscan.io/tx/${esc(e.signature)}" target="_blank" rel="noopener">${esc(e.signature.slice(0,12))}…</a>`:"—"}</td></tr>`;}).join("")
+      :`<tr><td colspan="8">Nenhuma transação nesta rodada ainda.</td></tr>`;
     $("events").innerHTML=(s.events||[]).slice().reverse().map(e=>`<tr>
       <td>${new Date(e.ts).toLocaleTimeString("pt-BR")}</td><td><strong>${esc(e.event)}</strong></td>
       <td>${esc(e.symbol||"")}</td><td class="mono">${esc([e.profile,e.reason,e.pnlPct!=null?fmt(e.pnlPct)+"%":"",e.pnlSimSol!=null?fmt(e.pnlSimSol,6)+" SOL":"",e.signature||"",e.mint||""].filter(Boolean).join(" · "))}</td></tr>`).join("");
