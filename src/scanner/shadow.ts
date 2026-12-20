@@ -979,6 +979,10 @@ export async function runScannerShadow(
       // BOB copycat tiro8: sem candle entrou e invalidou -4,61% em 20s.
       // Sem candle só explosão positiva forte (>=15%), não |chg|>=8.
       const semCandleCego = signalProfile === "nascimento" && m.candles === 0 && chgM5 < 15;
+      // Nascimento sintético (amplitude 0): wins poolAge 1-5min,
+      // losses 6-9min (KIN3TIQ 6min -25% quote tiro9; BOB 9min).
+      const nascimentoVelho = signalProfile === "nascimento" && m.amplitudePct === 0 &&
+        token.poolCreatedAtMs != null && Date.now() - token.poolCreatedAtMs > 5 * 60_000;
       // Nascimento: trend1 contra só em dip fundo. Demais perfis: dip é a
       // tese (micro-dip), mas trend1 < -4% é queda em curso, não dip —
       // LAMPORT frenético R5 entrou trend1 -6,6% pos0,58 e stopou -7,8%.
@@ -1003,10 +1007,10 @@ export async function runScannerShadow(
       // oscilante trend1 -0,36% invalidada -20% em 33s, -0,008266 SOL
       // auditado apagou os TPs). Trend1 positivo mantém repetição.
       const janelaExaurida = (tpCountByMint.get(token.mint) ?? 0) >= 2 && m.candles > 0 && m.trend1Pct < 0;
-      if (semCandleCego || facaCaindo || topoNascimento || janelaExaurida) {
+      if (semCandleCego || nascimentoVelho || facaCaindo || topoNascimento || janelaExaurida) {
         journal("entrada_bloqueada_direcao", {
           symbol: token.symbol, mint: token.mint, profile: signalProfile,
-          motivo: semCandleCego ? "sem_candle_sem_janela" : topoNascimento ? "nascimento_topo_range" : janelaExaurida ? "janela_exaurida_pos_tp" : "trend1_contra_pos_alta",
+          motivo: nascimentoVelho ? "nascimento_sintetico_velho" : semCandleCego ? "sem_candle_sem_janela" : topoNascimento ? "nascimento_topo_range" : janelaExaurida ? "janela_exaurida_pos_tp" : "trend1_contra_pos_alta",
           trend1Pct: m.trend1Pct, trend5Pct: m.trend5Pct, trend15Pct: m.trend15Pct,
           posInRange: m.posInRange, candles: m.candles, chgM5Pct: chgM5,
         });
@@ -1105,7 +1109,10 @@ export async function runScannerShadow(
       // Fallback quote não ganha divergência larga: quote inflado vs
       // feed foi a entrada OPCAT −5,5% em 22s (2026-12-19). Só swap
       // real prova que o feed ficou para trás.
-      maxDivergencePct: janelaGate && swap?.txHash !== "jupiter_quote_fallback" ? 4 : undefined,
+      // Divergência larga só frenético/nascimento (SINGULARITY
+      // oscilante div 3,89% entrou e fez -11% quote tiro9).
+      maxDivergencePct: janelaGate && swap?.txHash !== "jupiter_quote_fallback" &&
+        (signalProfile === "frenetico" || signalProfile === "nascimento") ? 4 : undefined,
       // Frenético/nascimento: swap de 32s já é passado (tiro1: entrada
       // swapAge 32,8s divergência 3,3%, fill +4,5% sobre gate, -3,17%
       // em 54s). Janela viva exige swap fresco.
