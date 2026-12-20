@@ -705,7 +705,7 @@ export async function runScannerShadow(
   ]);
   function mergeCandidate(c: Candidate, nowMs: number): void {
     if (!reservoir.has(c.mint) && !watch.has(c.mint) &&
-        (MAJOR_MINTS.has(c.mint) || c.liquidityUsd > 750_000)) return;
+        (MAJOR_MINTS.has(c.mint) || c.liquidityUsd > 400_000)) return;
     const prev = reservoir.get(c.mint);
     reservoir.set(c.mint, {
       ...c,

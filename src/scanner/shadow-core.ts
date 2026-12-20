@@ -69,6 +69,11 @@ export function cheapScore(c: {
   // Movimento m5 extremo costuma ser topo/colapso, não oscilação aproveitável.
   const ch = Math.abs(c.priceChangeM5Pct ?? 0);
   if (ch > 60) score -= Math.min(25, (ch - 60) / 4);
+  // Movimento m5 é o produto (oscilação): sem bônus, major calmo com
+  // volume (JLP/ORCA/DOGE amplitude 0,2%) ocupava watchlist inteira
+  // no tiro5 ciclo2. Bônus p/ faixa aproveitável, penalidade p/ parado.
+  if (ch >= 3 && ch <= 35) score += 5 + 10 * Math.min(1, (ch - 3) / 15);
+  else if (ch < 1) score -= 12;
   // Volume desproporcional à liquidez = wash: não ranqueia no topo
   // (OSTR/MEMEPLOYED cheapScore 99/96,9 drenaram em 2026-12-19).
   // Exceção janela rápida (FIDO): oscilação m5 grande + txns vivos =
@@ -379,7 +384,9 @@ export function evictionReason(t: EvictionInput): string | null {
   if (dwellMs < MIN_DWELL_MS) return null;
   if (t.state === "HOT" || t.state === "COOLDOWN") return null;
   const m = t.verdict?.metrics;
-  if (t.lowVolChecks >= 2) return "vol10_baixo_2_checks";
+  // vol10 atrasado não expulsa volume vivo atual (PEPEMAS cheapScore
+  // 83,7 volM5 US$12,2k expulso vol10_baixo em 183s).
+  if (t.lowVolChecks >= 2 && (t.cheapScore ?? 0) < 80) return "vol10_baixo_2_checks";
   if (m && m.trend5Pct <= -15 && m.trend1Pct < 0)
     return `colapso_t5_${m.trend5Pct.toFixed(1)}pct`;
   if (

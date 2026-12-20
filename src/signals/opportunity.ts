@@ -204,7 +204,13 @@ export function evaluateOpportunity(
     path > 0 ? Math.abs(Math.log(last.close / tail[0]!.close)) / path : 0;
 
   if (cfg.v2) {
-    if (vol10 < cfg.minVol10Usd)
+    // Momentum vivo resgata qualquer perfil (PEPEMAS ciclo2 tiro5:
+    // oscilante t5 +19,2 t15 +19,6 ampl 7 efic ~1,0 reprovado só por
+    // vol10 14.170 < 15.000, margem 5,5%; vol10 é janela atrasada).
+    const momentumResgate =
+      amplitudePct >= 6 && trend5Pct > 10 && (trend15Pct ?? 0) > 10 &&
+      efficiency3 >= 0.5 && vol10 >= cfg.minVol10Usd * 0.7;
+    if (vol10 < cfg.minVol10Usd && !momentumResgate)
       fails.push(`vol10 $${vol10.toFixed(0)} < $${cfg.minVol10Usd}`);
     if (amplitudePct < cfg.minAmplitudePct)
       fails.push(
@@ -216,10 +222,10 @@ export function evaluateOpportunity(
     // entrar na oscilação, não esperar dip de 12% que só vem no
     // colapso. Dip mínimo 2% evita comprar o tick exato do topo;
     // pos até 0,9 porque momentum vive perto do topo por definição.
-    const momentumVivo =
-      profNow === "frenetico" && vol10 >= cfg.minVol10Usd &&
+    const momentumVivo = momentumResgate ||
+      (profNow === "frenetico" && vol10 >= cfg.minVol10Usd &&
       amplitudePct >= 6 && (trend15Pct ?? 0) > 20 && trend5Pct > 0 &&
-      efficiency3 >= 0.3;
+      efficiency3 >= 0.3);
     const minDip = momentumVivo ? 2
       : profNow === "frenetico" ? Math.min(cfg.minMicroDipPct, 6) : cfg.minMicroDipPct;
     if (microDip3Pct < minDip)
