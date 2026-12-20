@@ -18,6 +18,9 @@ import {
   parseManualCommandQueue, validateManualParams, validateManualRebuySol,
   type ManualCommand,
 } from "../src/manual/manual-core.js";
+import {
+  clearAutoHistoryOffline, clearManualHistoryOffline,
+} from "../src/manual/history.js";
 
 loadEnv();
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -221,7 +224,7 @@ app.post("/api/manual/command", (req, res) => {
     return;
   }
   const name = String(req.body?.command || "");
-  if (!["add_opportunity", "buy_now", "sell_now", "rebuy_manual", "confirm_risk", "cancel_slot"].includes(name)) {
+  if (!["add_opportunity", "buy_now", "sell_now", "rebuy_manual", "confirm_risk", "cancel_slot", "clear_history"].includes(name)) {
     res.status(400).json({ ok: false, error: "command inválido" }); return;
   }
   const id = String(req.body?.id || "").slice(0, 80);
@@ -233,6 +236,8 @@ app.post("/api/manual/command", (req, res) => {
     const v = validateManualParams(req.body?.params);
     if (!v.ok) { res.status(400).json({ ok: false, error: v.error }); return; }
     cmd.params = v.params;
+  } else if (name === "clear_history") {
+    // sem slotId: limpa o histórico manual inteiro (arquivando)
   } else {
     const slotId = String(req.body?.slotId || "");
     if (!slotId) { res.status(400).json({ ok: false, error: "slotId obrigatório" }); return; }
@@ -263,6 +268,55 @@ app.post("/api/manual/command", (req, res) => {
     return;
   }
   res.json({ ok: true, seq: full.seq, command: name });
+});
+
+// Limpar histórico = arquivar (nunca deletar). Manual: rodando vai por
+// comando ao executor (ele detém transações em memória); parado, a UI
+// arquiva direto preservando slots persistidos/forwards. Automático:
+// só parado (journal da rodada aberta não se arquiva no meio).
+app.post("/api/manual/clear-history", (req, res) => {
+  if (child && childKind === "manual") {
+    const id = String(req.body?.id || "").slice(0, 80) || `clear-${Date.now()}`;
+    mkdirSync(MANUAL_DATA_DIR, { recursive: true });
+    const queuePath = join(MANUAL_DATA_DIR, "commands.json");
+    const queue = existsSync(queuePath)
+      ? parseManualCommandQueue(readFileSync(queuePath, "utf8"))
+      : { seq: 0, commands: [] as ManualCommand[] };
+    const full: ManualCommand = {
+      id, command: "clear_history", seq: queue.seq + 1, issuedAtMs: Date.now(),
+    };
+    queue.seq = full.seq;
+    queue.commands = [...queue.commands.slice(-100), full];
+    const wr = writeFileAtomicSync(queuePath, JSON.stringify(queue), { retries: 10, baseDelayMs: 50 });
+    if (!wr.ok) {
+      res.status(500).json({ ok: false, error: `falha ao enfileirar limpeza: ${wr.error}` });
+      return;
+    }
+    res.json({ ok: true, queued: true, seq: full.seq,
+      note: "limpeza enfileirada; resultado no ack do state manual" });
+    return;
+  }
+  try {
+    const r = clearManualHistoryOffline(MANUAL_DATA_DIR);
+    res.json({ ok: true, archived: r.archived, preserved: r.preserved,
+      transactionsCleared: r.transactionsCleared, archiveDir: r.archiveDir });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: `falha ao limpar histórico manual: ${String(err)}` });
+  }
+});
+
+app.post("/api/scanner/clear-history", (_req, res) => {
+  if (child && childKind === "auto") {
+    res.status(409).json({ ok: false,
+      error: "rodada automática em execução — pare a rodada antes de limpar o histórico" });
+    return;
+  }
+  try {
+    const r = clearAutoHistoryOffline(DATA_DIR);
+    res.json({ ok: true, archived: r.archived, archiveDir: r.archiveDir });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: `falha ao limpar histórico automático: ${String(err)}` });
+  }
 });
 
 app.listen(PORT, HOST, () =>

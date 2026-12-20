@@ -14,7 +14,11 @@ import {
   validateManualParams, checkExit, firstBuyDipReached, rebuySignal,
   applyBuy, applySell, emptyPosition, absoluteRiskFlags,
   divergencePct, executableRebuyCheck, firstBuyExecutableCheck, routeAlert,
+  summarizeByMode,
 } from "../src/manual/manual-core.ts";
+import {
+  clearAutoHistoryOffline, clearManualHistoryOffline,
+} from "../src/manual/history.ts";
 import { runManual } from "../src/manual/runtime.ts";
 import { writeFileAtomicSync } from "../src/fs-atomic.ts";
 
@@ -54,6 +58,61 @@ const ra = routeAlert({ priceImpactPct: 1.51, monitoredLiquidityUsd: 37_336,
   routePools: [{ ammKey: "poolPequeno", label: "Meteora", inputMint: null, outputMint: null, percent: 100, liquidityUsd: 257 }] });
 assert.equal(ra.alert, true, "alerta impacto+rota pequena");
 assert.equal(ra.reasons.length, 2);
+
+// diagnóstico por modo: simulação nunca soma com live
+{
+  const bm = summarizeByMode([
+    { type: "VENDA", pnlSol: 0.02, mode: "paper" },
+    { type: "VENDA", pnlSol: 0.03, mode: "live-dry" },
+    { type: "VENDA", pnlSol: -0.01, mode: "live" },
+    { type: "VENDA", pnlSol: 0.005, dryRun: false }, // legado live
+    { type: "VENDA", pnlSol: 0.04, dryRun: true },   // legado simulação
+    { type: "COMPRA", pnlSol: null, mode: "live" },
+    { type: "VENDA EXTERNA", pnlSol: 0.5, mode: "live" },
+  ]);
+  assert.ok(Math.abs(bm.paper.realizedPnlSol - 0.02) < 1e-12 && bm.paper.closed === 1);
+  assert.ok(Math.abs(bm["live-dry"].realizedPnlSol - 0.03) < 1e-12 && bm["live-dry"].closed === 1);
+  assert.ok(Math.abs(bm.live.realizedPnlSol - -0.005) < 1e-12 && bm.live.closed === 2, "live só live");
+  assert.ok(Math.abs(bm.legado_simulacao.realizedPnlSol - 0.04) < 1e-12);
+}
+// limpar histórico offline: arquiva fechado, preserva aberto/forward
+{
+  const { mkdirSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "history-smoke-"));
+  const mkDos = (id, status) => {
+    mkdirSync(join(dir, id), { recursive: true });
+    writeFileSync(join(dir, id, "dossier.json"), JSON.stringify({ id, status }));
+  };
+  mkDos("dos-fechado", "fechado"); mkDos("dos-aberto", "em_posicao");
+  mkDos("dos-forward", "fechado"); mkDos("dos-cancelado", "cancelado");
+  writeFileSync(join(dir, "manual-state.json"), JSON.stringify({
+    slots: [{ id: "dos-aberto" }], forwards: [{ dossierId: "dos-forward" }],
+    transactions: [{ type: "VENDA", pnlSol: 0.01, mode: "live" }],
+  }));
+  writeFileSync(join(dir, "state.json"), JSON.stringify({
+    transactions: [1], events: [1],
+    summary: { realizedPnlSol: 0.01, byMode: { live: { realizedPnlSol: 0.01, closed: 1 } } },
+  }));
+  const r = clearManualHistoryOffline(dir);
+  assert.deepEqual(r.archived.sort(), ["dos-cancelado", "dos-fechado"], "arquiva fechado/cancelado");
+  assert.ok(existsSync(join(dir, "dos-aberto", "dossier.json")), "slot aberto preservado");
+  assert.ok(existsSync(join(dir, "dos-forward", "dossier.json")), "forward pendente preservado");
+  assert.ok(existsSync(join(r.archiveDir, "dos-fechado", "dossier.json")), "arquivado, não deletado");
+  assert.ok(existsSync(join(r.archiveDir, "transactions.json")), "transações arquivadas");
+  const st = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
+  assert.equal(st.transactions.length, 0); assert.equal(st.summary.byMode.live.realizedPnlSol, 0);
+  const ps = JSON.parse(readFileSync(join(dir, "manual-state.json"), "utf8"));
+  assert.equal(ps.transactions.length, 0, "persistido zerado: boot não recria histórico");
+  // automático offline: journals+state arquivados, lock preservado
+  const adir = mkdtempSync(join(tmpdir(), "history-auto-smoke-"));
+  writeFileSync(join(adir, "shadow-1.jsonl"), "{}\n");
+  writeFileSync(join(adir, "state.json"), "{}");
+  writeFileSync(join(adir, "scanner.lock"), "0");
+  const ra = clearAutoHistoryOffline(adir);
+  assert.deepEqual(ra.archived.sort(), ["shadow-1.jsonl", "state.json"]);
+  assert.ok(existsSync(join(adir, "scanner.lock")), "lock preservado");
+  assert.ok(existsSync(join(ra.archiveDir, "shadow-1.jsonl")), "journal arquivado");
+}
 
 // escrita atômica resiliente: EPERM transitório (Windows) e falha total
 {
@@ -218,7 +277,7 @@ await waitFor("recompra manual", () => ackOf("rebuyManual1")?.status === "ok");
 send({ id: "rebuyManual1", command: "rebuy_manual", slotId: idA, rebuySol: 0.02 });
 await waitFor("duplicado ignorado", () => readState().commandAcks.filter((a) => a.id === "rebuyManual1").length >= 2);
 assert.equal(slotOf(A).position.buys, buysBefore + 1, "comando duplicado não executa 2x");
-assert.equal(slotOf(A).rebuyAutoRemaining, 0, "manual não consome automática");
+assert.equal(slotOf(A).rebuyAutoRemaining, 0, "manual consome automática (floor 0, já estava 0)");
 
 // lucro mínimo fecha A
 prices.set(A, 1.3);
@@ -305,6 +364,7 @@ assert.equal(slotOf(H).position.buys, 1, "recompra automática bloqueada pelo fr
 assert.equal(slotOf(H).rebuyAutoRemaining, 1, "recompra automática não consumida");
 send({ id: "rebuyHmanual", command: "rebuy_manual", slotId: idH, rebuySol: 0.02 });
 await waitFor("recompra manual livre pausado", () => ackOf("rebuyHmanual")?.status === "ok" && slotOf(H)?.position.buys === 2);
+assert.equal(slotOf(H).rebuyAutoRemaining, 0, "recompra manual consumiu a automática restante");
 send({ id: "sellH", command: "sell_now", slotId: idH });
 await waitFor("venda livre pausado", () => ackOf("sellH")?.status === "ok" && !slotOf(H));
 send({ id: "museResume2", command: "muse_resume_entries" });
@@ -386,6 +446,60 @@ await waitFor("resume3 ack", () => ackOf("museResume3")?.status === "ok");
 send({ id: "sellL", command: "sell_now", slotId: idL });
 await waitFor("L vendido", () => ackOf("sellL")?.status === "ok" && !slotOf(L));
 
+// ---- recompra manual consome automática, sem limite p/ manual
+const K = M("K"), S = M("S");
+prices.set(K, 1); execPrices.set(K, 1);
+send({ id: "addK", command: "add_opportunity", params: {
+  mint: K, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0,
+  rebuySol: 0.05, rebuyCount: 2, rebuyDipMinPct: 2, rebuyDipMaxPct: 5, stopLossPct: 50 } });
+await waitFor("K 1ª compra", () => slotOf(K)?.position.buys === 1);
+const idK = slotOf(K).id;
+assert.equal(slotOf(K).rebuyAutoRemaining, 2);
+send({ id: "rebuyK1", command: "rebuy_manual", slotId: idK, rebuySol: 0.02 });
+await waitFor("manual K1", () => ackOf("rebuyK1")?.status === "ok" && slotOf(K)?.position.buys === 2);
+assert.equal(slotOf(K).rebuyAutoRemaining, 1, "2 automáticas -> manual -> resta 1");
+send({ id: "rebuyK2", command: "rebuy_manual", slotId: idK, rebuySol: 0.02 });
+await waitFor("manual K2", () => ackOf("rebuyK2")?.status === "ok" && slotOf(K)?.position.buys === 3);
+assert.equal(slotOf(K).rebuyAutoRemaining, 0, "manual de novo -> 0");
+send({ id: "rebuyK3", command: "rebuy_manual", slotId: idK, rebuySol: 0.02 });
+await waitFor("manual K3 sem automática", () => ackOf("rebuyK3")?.status === "ok" && slotOf(K)?.position.buys === 4);
+assert.equal(slotOf(K).rebuyAutoRemaining, 0, "manual sem limite mesmo com automáticas esgotadas");
+const evK = readEvents(idK).filter((e) => e.type === "recompra_manual_executada");
+assert.deepEqual(evK.map((e) => e.rebuyAutoRemainingAfter), [1, 0, 0],
+  "evento registra restantes após cada manual");
+send({ id: "sellK", command: "sell_now", slotId: idK });
+await waitFor("K vendido", () => ackOf("sellK")?.status === "ok" && !slotOf(K));
+
+// automática após manual mede recuo desde o fill MANUAL
+prices.set(S, 1); execPrices.set(S, 1);
+send({ id: "addS", command: "add_opportunity", params: {
+  mint: S, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0,
+  rebuySol: 0.05, rebuyCount: 2, rebuyDipMinPct: 2, rebuyDipMaxPct: 5, stopLossPct: 50 } });
+await waitFor("S 1ª compra", () => slotOf(S)?.position.buys === 1);
+const idS = slotOf(S).id;
+prices.set(S, 0.9); execPrices.set(S, 0.9); // -10%: fora do range, automática não dispara
+await sleep(600);
+assert.equal(slotOf(S).position.buys, 1, "fora do range não recompra");
+send({ id: "rebuySmanual", command: "rebuy_manual", slotId: idS, rebuySol: 0.02 });
+await waitFor("manual S a 0,90", () => ackOf("rebuySmanual")?.status === "ok" && slotOf(S)?.position.buys === 2);
+assert.equal(slotOf(S).rebuyAutoRemaining, 1);
+assert.ok(Math.abs(slotOf(S).lastBuyPriceUsd - 0.9) < 0.01, "referência = fill manual");
+prices.set(S, 0.9 * 0.97); execPrices.set(S, 0.9 * 0.97); // -3% do fill manual (não da 1ª compra)
+await waitFor("automática desde fill manual", () => slotOf(S)?.position.buys === 3, 20000);
+assert.equal(slotOf(S).rebuyAutoRemaining, 0);
+send({ id: "sellS", command: "sell_now", slotId: idS });
+await waitFor("S vendido", () => ackOf("sellS")?.status === "ok" && !slotOf(S));
+
+// diagnóstico do state separado por modo (tudo paper aqui)
+{
+  const bm = readState().summary.byMode;
+  assert.ok(bm.paper.closed >= 5, `paper fechadas ${bm.paper.closed}`);
+  assert.equal(bm.live.closed, 0, "live zerado: simulação não vaza p/ live");
+  assert.equal(bm["live-dry"].closed, 0);
+  assert.ok(readState().transactions.every((t) => t.mode === "paper"),
+    "transações marcadas com o modo");
+}
+
 writeFileSync(join(dataDir, "stop-request.json"), "{}");
 await runtime;
 
@@ -397,6 +511,46 @@ assert.ok(rows.every((r) => "wouldEnterAuto" in r && "resultSol" in r && "mfePct
 assert.ok(readFileSync(join(dataDir, "export/dataset.csv"), "utf8").startsWith("schemaVersion,id,mint"), "csv header");
 assert.ok(existsSync(join(dataDir, "export/resumos", idA + ".md")), "resumo md");
 assert.ok(dossierDirs().length >= 4, "dossiês em disco");
+
+// ---- limpar histórico rodando: arquiva fechados, preserva slot aberto
+{
+  const T = M("T");
+  prices.set(T, 1); execPrices.set(T, 1);
+  // stop-request anterior já consumido? runtime novo limpa no boot se existir
+  runtime = runManual({ dataDir, mode: "paper", deps, pollMs: 50, candleMs: 600_000, retrySleepMs: 10, watchWallet: M("W") });
+  await waitFor("boot p/ limpar", () => readState().running);
+  send({ id: "addT", command: "add_opportunity", params: {
+    mint: T, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0, stopLossPct: 50 } });
+  await waitFor("T em posição", () => slotOf(T)?.position.buys === 1);
+  const idT = slotOf(T).id;
+  assert.ok(readState().summary.byMode.paper.closed > 0, "histórico presente antes de limpar");
+  // fechado sem forward pendente (os reais do smoke têm forward 60m aberto)
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(join(dataDir, "dos-fake-fechado"), { recursive: true });
+  writeFileSync(join(dataDir, "dos-fake-fechado", "dossier.json"),
+    JSON.stringify({ id: "dos-fake-fechado", status: "fechado" }));
+  send({ id: "clear1", command: "clear_history" });
+  await waitFor("clear ack", () => ackOf("clear1")?.status === "ok");
+  assert.ok(slotOf(T), "slot aberto preservado após limpar");
+  assert.equal(slotOf(T).position.buys, 1, "posição viva intacta");
+  assert.ok(existsSync(join(dataDir, idT, "dossier.json")), "dossiê aberto preservado");
+  assert.ok(!existsSync(join(dataDir, "dos-fake-fechado")), "dossiê fechado saiu da raiz");
+  assert.ok(existsSync(join(dataDir, idA, "dossier.json")),
+    "fechado com forward pendente preservado");
+  const arquivo = join(dataDir, "arquivo");
+  const stamps = readdirSync(arquivo);
+  assert.ok(stamps.some((st) => existsSync(join(arquivo, st, "dos-fake-fechado", "dossier.json"))),
+    "dossiê fechado arquivado, não deletado");
+  assert.ok(stamps.some((st) => existsSync(join(arquivo, st, "transactions.json"))),
+    "transações arquivadas");
+  assert.equal(readState().transactions.length, 0, "transações zeradas");
+  assert.equal(readState().summary.byMode.paper.closed, 0, "diagnóstico zerado");
+  assert.equal(readState().summary.byMode.live.realizedPnlSol, 0);
+  send({ id: "sellT", command: "sell_now", slotId: idT });
+  await waitFor("T vendido após limpar", () => ackOf("sellT")?.status === "ok" && !slotOf(T));
+  writeFileSync(join(dataDir, "stop-request.json"), "{}");
+  await runtime;
+}
 
 // ---- LIVE simulado: posição pelo delta real da ATA (caso FROGBOY
 // 2026-12-20: quote 5.701.826.572, recebido +1,008%, sobra na carteira)

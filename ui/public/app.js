@@ -42,6 +42,9 @@ function startLive(){const c=cfg();if(!c)return;const x=prompt("LIVE REAL com di
 document.querySelectorAll('[data-start]').forEach(b=>b.addEventListener('click',()=>start(b.dataset.start)));
 $("btnLive").addEventListener('click',startLive);
 $("btnStop").addEventListener('click',stop);
+$("btnClearAuto").addEventListener('click',()=>{
+if(!confirm("Limpar o histórico AUTOMÁTICO?\n\nArquiva (NÃO deleta) os journals e o diagnóstico da última rodada em data-scanner-shadow/arquivo/<data-hora>/ e zera a tela. Exige a rodada parada."))return;
+post("/api/scanner/clear-history",{});});
 
 // ------------------------------------------------------------- manual
 const mNum=id=>{const v=$(id).value;return v===""?null:Number(v);};
@@ -75,6 +78,9 @@ document.querySelectorAll('[data-mstart]').forEach(b=>b.addEventListener('click'
 $("btnManualLive").addEventListener('click',mStartLive);
 $("btnManualAdd").addEventListener('click',mAdd);
 $("btnManualStop").addEventListener('click',mStop);
+$("btnClearManual").addEventListener('click',()=>{
+if(!confirm("Limpar o histórico MANUAL?\n\nArquiva (NÃO deleta) os dossiês fechados/cancelados em data-manual/arquivo/<data-hora>/, zera diagnóstico (paper/live-dry/live) e a lista de transações/eventos.\nSlot aberto, posição viva e forward pendente são PRESERVADOS."))return;
+post("/api/manual/clear-history",{id:cmdId()});});
 
 // Botões por slot manual (delegação: slots são re-renderizados a cada tick)
 let rebuySlot=null;
@@ -133,8 +139,9 @@ Entrada $${fmt(x.entryPriceUsd,8)} → $${fmt(x.priceUsd,8)}<br>
 <span class="mono">${esc(x.mint)}</span></div>`).join("")
 :"<p>Nenhum slot ocupado — Discovery buscando oportunidade.</p>";
 const m=s.summary||{};
+const autoMode=s.mode==="live"?(s.dryRun?"live-dry (simulação)":"LIVE REAL"):s.mode==="paper"?"paper (simulação)":esc(s.mode||"shadow");
 $("diag").innerHTML=`Sinais ${m.signals?.length??0} · slots abertos ${m.slotsOpened??0} · fechados ${m.slotsClosed??0} ·
-PnL simulado/paper <strong class="${cls(m.slotPnlSimSol??0)}">${fmt(m.slotPnlSimSol,6)} SOL</strong> ·
+PnL realizado desta rodada [${autoMode}] <strong class="${cls(m.slotPnlMetaSol??0)}">${fmt(m.slotPnlMetaSol,6)} SOL</strong> ·
 discovery ${m.discoveryCycles??0} ciclos · rotações ${m.rotations??0} ·
 Gecko ${m.api?.geckoRequests??0} req (${m.api?.gecko429??0}×429) · Dex ${m.api?.dexRequests??0} req (${m.api?.dex429??0}×429)`;
 $("watch").innerHTML=(s.watchlist||[]).map(t=>`<tr><td><strong>${esc(t.symbol)}</strong></td><td>${esc(t.state)}</td>
@@ -203,12 +210,14 @@ ${!hasPos?`<button data-slot-btn="cancel" data-slot-id="${esc(x.id)}" ${running?
 </div></div>`;}).join("")
 :`<p>Nenhum slot manual ocupado.${running?" Adicione uma oportunidade pelo formulário.":""}</p>`+
 ((man?.pausedOtherMode||[]).length?`<p>Slots pausados de outro modo (retomam ao iniciar naquele modo): ${man.pausedOtherMode.map(x=>esc(x.symbol||x.mint)+" ("+esc(x.mode)+")").join(", ")}</p>`:"");
-$("diag").innerHTML=man?`Slots manuais abertos ${slots.length}/3 · PnL realizado (vendas) <strong class="${cls(man.summary?.realizedPnlSol??0)}">${fmt(man.summary?.realizedPnlSol,6)} SOL</strong> · SOL $${fmt(man.solPriceUsd)} · ${esc(man.externalNote||"")}`:"—";
+const bm=man?.summary?.byMode||{};
+const modePnl=(label,v)=>`${label} <strong class="${cls(v?.realizedPnlSol??0)}">${fmt(v?.realizedPnlSol??0,6)} SOL</strong> (${v?.closed??0} fechada${(v?.closed??0)===1?"":"s"})`;
+$("diag").innerHTML=man?`Slots manuais abertos ${slots.length}/3 · PnL realizado por modo — ${modePnl("paper",bm.paper)} · ${modePnl("live-dry",bm["live-dry"])} · ${modePnl("LIVE REAL",bm.live)}${bm.legado_simulacao?.closed?` · ${modePnl("simulação antiga (sem modo)",bm.legado_simulacao)}`:""} · SOL $${fmt(man.solPriceUsd)} · ${esc(man.externalNote||"")}`:"—";
 const txs=man?.transactions||[];
 $("trades").innerHTML=txs.length?txs.slice().reverse().map(e=>`<tr>
 <td>${new Date(e.ts).toLocaleTimeString("pt-BR")}</td>
 <td><strong>${esc(e.symbol||"")}</strong><br><span class="mono">${esc(e.mint||"")}</span></td>
-<td>${esc(e.type)}${e.dryRun?" (dry)":""}</td>
+<td>${esc(e.type)}${e.mode?` (${esc(e.mode)})`:e.dryRun?" (dry)":""}</td>
 <td>${e.lotSol!=null?fmt(e.lotSol,4)+" SOL":"—"}</td>
 <td>${e.priceUsd!=null?"$"+fmt(e.priceUsd,8):"—"}</td>
 <td>${e.pnlPct!=null?`<strong class="${cls(e.pnlPct)}">${fmt(e.pnlPct)}%</strong><br>`:""}${e.pnlSol!=null?`<span class="${cls(e.pnlSol)}">${fmt(e.pnlSol,6)} SOL</span>`:"—"}</td>

@@ -15,12 +15,13 @@ import {
   divergencePct, emptyPosition, excursionStats, executableBuyPriceUsd,
   executableRebuyCheck, executableSellPriceUsd, firstBuyDipReached,
   firstBuyExecutableCheck, parseManualCommandQueue, rebuySignal,
-  riskMaterialSnapshot, routeAlert,
+  riskMaterialSnapshot, routeAlert, summarizeByMode,
   validateManualParams, validateManualRebuySol,
   type ManualCommand, type ManualParams, type PositionAccounting,
   type RouteAlert, type RoutePoolInfo,
 } from "./manual-core.js";
 import { Dossier, dossierId, listDossiers, type DossierStatus } from "./dossier.js";
+import { archiveClosedDossiers, archiveStamp } from "./history.js";
 import * as market from "./market.js";
 import type { PoolCandidate, PoolPoll, ExecutableQuote } from "./market.js";
 import {
@@ -407,6 +408,9 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       summary: {
         slotsOpen: slots.size,
         dossiersDir: dataDir,
+        // Realizado SEPARADO por modo (simulação nunca soma com live).
+        // realizedPnlSol mantido só p/ consumidores antigos; UI usa byMode.
+        byMode: summarizeByMode(transactions as any),
         realizedPnlSol: transactions
           .filter((t) => t.type === "VENDA")
           .reduce((sum, t) => sum + (Number(t.pnlSol) || 0), 0),
@@ -768,7 +772,11 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       s.firstBuyAtMs = s.firstBuyAtMs ?? Date.now();
       s.entryLiquidityUsd = s.lastLiquidityUsd;
     }
-    if (kind === "recompra_automatica") s.rebuyAutoRemaining = Math.max(0, s.rebuyAutoRemaining - 1);
+    // Recompra manual também consome uma automática restante (ordem
+    // Adriano 2026-12-20), floor 0 — e sem limite: esgotadas as
+    // automáticas, a manual segue permitida quantas vezes ele quiser.
+    if (kind === "recompra_automatica" || kind === "recompra_manual")
+      s.rebuyAutoRemaining = Math.max(0, s.rebuyAutoRemaining - 1);
     s.rebuyOutOfRangeLatch = false;
     s.rebuyAttempts = 0;
     if (r.signature) s.ownSignatures.push(r.signature);
@@ -827,7 +835,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       ts: new Date().toISOString(), symbol: s.symbol, mint: s.mint,
       type: "COMPRA", lotSol: sol, priceUsd: fillPriceUsd, pnlPct: null,
       pnlSol: null, reason: kind, signature: r.signature ?? null,
-      dryRun: r.dryRun, dossierId: s.id,
+      dryRun: r.dryRun, mode: opts.mode, dossierId: s.id,
     });
     uiEvent("fill_compra", s, `${kind} ${sol} SOL`);
     syncDossier(s); persist(); writeState(true);
@@ -1043,7 +1051,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           ts: new Date().toISOString(), symbol: s.symbol, mint: s.mint,
           type: "VENDA", lotSol: r.costSol + sweepNetSol, priceUsd: s.lastPriceUsd,
           pnlPct: finalPnlPct, pnlSol: resultSol, reason,
-          signature: r.signature ?? null, dryRun: r.dryRun, dossierId: s.id,
+          signature: r.signature ?? null, dryRun: r.dryRun, mode: opts.mode, dossierId: s.id,
         });
         uiEvent("fill_venda", s, `${reason} resultado ${resultSol.toFixed(6)} SOL`);
         slots.delete(s.id);
@@ -1268,7 +1276,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         ts: new Date().toISOString(), symbol: s.symbol, mint: s.mint,
         type: "COMPRA EXTERNA", lotSol: costSol, priceUsd: s.lastPriceUsd,
         pnlPct: null, pnlSol: null, reason: "carteira_direta",
-        signature, dossierId: s.id,
+        signature, mode: opts.mode, dossierId: s.id,
       });
     } else {
       const outRaw = -deltaRaw;
@@ -1292,7 +1300,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           pnlPct: applied.basisRemovedSol > 0
             ? (applied.realizedPnlSol / applied.basisRemovedSol) * 100 : null,
           pnlSol: applied.realizedPnlSol, reason: "carteira_direta",
-          signature, dossierId: s.id,
+          signature, mode: opts.mode, dossierId: s.id,
         });
         uiEvent("external_sell", s, `${outRaw} raw`);
       } else {
@@ -2050,10 +2058,60 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         if (s.busy) { ack(cmd, "erro", "slot ocupado executando outra operação", s.id); return; }
         const v = validateManualRebuySol(cmd.rebuySol);
         if (!v.ok) { ack(cmd, "erro", v.error, s.id); return; }
-        dossierOf(s).event("comando_manual", { command: "rebuy_manual", commandId: cmd.id, sol: v.sol });
+        const remainingBefore = s.rebuyAutoRemaining;
+        dossierOf(s).event("comando_manual", {
+          command: "rebuy_manual", commandId: cmd.id, sol: v.sol,
+          rebuyAutoRemainingBefore: remainingBefore,
+        });
         const r = await doBuy(s, v.sol, "recompra_manual", { commandId: cmd.id });
+        if (r.ok) {
+          // Manual consome 1 automática restante (floor 0), sem limite
+          // p/ manual; automática seguinte mede recuo desde este fill
+          // (lastBuyPriceUsd já atualizado no applyBuy).
+          dossierOf(s).event("recompra_manual_executada", {
+            commandId: cmd.id, sol: v.sol,
+            rebuyAutoRemainingBefore: remainingBefore,
+            rebuyAutoRemainingAfter: s.rebuyAutoRemaining,
+            lastBuyPriceUsd: s.position.lastBuyPriceUsd,
+          });
+        }
         ack(cmd, r.ok ? "ok" : "erro",
-          r.ok ? `recompra manual de ${v.sol} SOL executada (não consome a automática)` : r.error, s.id);
+          r.ok ? `recompra manual de ${v.sol} SOL executada (automáticas restantes: ${s.rebuyAutoRemaining})` : r.error, s.id);
+        return;
+      }
+      case "clear_history": {
+        // Arquiva dossiês fechados e zera diagnóstico/transações.
+        // Slot aberto (este modo + pausado de outro) e forward pendente
+        // preservados; posição viva não é tocada.
+        const preserve = new Set<string>([
+          ...slots.keys(),
+          ...otherModeSlots.map((x) => x.id),
+          ...forwards.map((f) => f.dossierId),
+        ]);
+        const stamp = archiveStamp();
+        let archived: string[] = [];
+        let archiveDir = join(dataDir, "arquivo", stamp);
+        try {
+          const res = archiveClosedDossiers(dataDir, preserve, stamp);
+          archived = res.archived; archiveDir = res.archiveDir;
+          if (transactions.length) {
+            mkdirSync(archiveDir, { recursive: true });
+            writeFileAtomicSync(join(archiveDir, "transactions.json"),
+              JSON.stringify(transactions, null, 2), { retries: 6, baseDelayMs: 25 });
+          }
+        } catch (err) {
+          ack(cmd, "erro", `falha ao arquivar histórico: ${String(err)}`);
+          return;
+        }
+        const txCleared = transactions.length;
+        transactions.length = 0;
+        recentEvents.length = 0;
+        commandAcks.length = 0;
+        uiEvent("historico_limpo", null,
+          `${archived.length} dossiê(s) arquivado(s) em arquivo/${stamp}; ${preserve.size} aberto(s)/forward preservado(s)`);
+        persist(); writeState(true);
+        ack(cmd, "ok",
+          `histórico limpo: ${archived.length} dossiê(s) arquivado(s), ${txCleared} transação(ões) zerada(s), ${preserve.size} slot(s)/forward preservado(s) — arquivo em ${archiveDir}`);
         return;
       }
     }

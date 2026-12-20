@@ -319,6 +319,37 @@ export function applyTransferOut(
   };
 }
 
+export type ManualMode = "paper" | "live-dry" | "live";
+export interface ModeSummary { realizedPnlSol: number; closed: number }
+export type SummaryByMode = Record<ManualMode | "legado_simulacao", ModeSummary>;
+
+/**
+ * Diagnóstico realizado SEPARADO por modo — simulação nunca soma com
+ * live (ordem Adriano 2026-12-20). Conta vendas finais (type VENDA);
+ * transação antiga sem `mode`: dryRun=false é live, dryRun=true cai em
+ * legado_simulacao (paper × live-dry não dá p/ distinguir no registro
+ * velho — não inventar modo).
+ */
+export function summarizeByMode(
+  transactions: Array<{ type?: string; pnlSol?: number | null; mode?: string; dryRun?: boolean }>
+): SummaryByMode {
+  const out: SummaryByMode = {
+    paper: { realizedPnlSol: 0, closed: 0 },
+    "live-dry": { realizedPnlSol: 0, closed: 0 },
+    live: { realizedPnlSol: 0, closed: 0 },
+    legado_simulacao: { realizedPnlSol: 0, closed: 0 },
+  };
+  for (const t of transactions) {
+    if (t.type !== "VENDA") continue;
+    const key = t.mode === "paper" || t.mode === "live-dry" || t.mode === "live"
+      ? t.mode
+      : t.dryRun === false ? "live" : "legado_simulacao";
+    out[key].realizedPnlSol += Number(t.pnlSol) || 0;
+    out[key].closed++;
+  }
+  return out;
+}
+
 // ----------------------------------------------------------------- comandos
 
 export type ManualCommandName =
@@ -329,6 +360,9 @@ export type ManualCommandName =
   | "rebuy_manual"
   | "confirm_risk"
   | "cancel_slot"
+  /** Limpar histórico: arquiva dossiês fechados e zera diagnóstico/
+   *  transações; slot aberto e forward pendente são preservados. */
+  | "clear_history"
   /** Freio da API Muse: pausa entradas novas (add/1ª compra/recompra
    *  automática) sem bloquear saídas nem botões do dono. */
   | "muse_pause_entries"

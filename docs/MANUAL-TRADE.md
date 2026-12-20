@@ -33,7 +33,13 @@ de coleta/aprendizado — não promete edge.
    ≥60%) não bloqueia — exige **confirmação extra** no slot. Honeypot sem
    rota de venda no quote pré-compra é recusado (impossibilidade de saída).
 4. Cada slot ocupado tem **Vender agora** e **Recompra** (modal com valor
-   SOL), sempre com confirmação. Recompra manual não consome a automática.
+   SOL), sempre com confirmação. Recompra manual **consome uma recompra
+   automática restante** (floor 0), mas não tem limite: esgotadas as
+   automáticas, a manual segue permitida. A recompra automática mede o
+   recuo do range desde a **última compra/recompra** — automática,
+   manual, Comprar agora ou externa detectada (referência atualizada em
+   todos os caminhos). Evento `recompra_manual_executada` registra
+   quantas automáticas restaram depois.
    Slot aguardando recuo da 1ª compra tem **Comprar agora (ignora recuo)**:
    compra o valor da primeira compra imediatamente, independente do recuo,
    da divergência executável e do pause da API Muse — ordem manual do
@@ -172,3 +178,23 @@ valor do quote e sobraram 57,47 tokens + rent preso):
 - Mesmo princípio no automático live (executor compartilhado + varredura
   na venda de slot e de entrada descartada, baseline pré-compra protege
   tokens pré-existentes do dono), sem mudar estratégia/gates.
+
+## Diagnóstico por modo e limpar histórico (2026-12-20)
+
+- **Diagnóstico nunca mistura simulação com live**: o realizado manual é
+  separado em `summary.byMode` (paper / live-dry / LIVE REAL, cada um com
+  PnL e nº de fechadas); transações novas são marcadas com o modo.
+  Transação antiga sem modo: `dryRun=false` conta como live, `dryRun=true`
+  como "simulação antiga (sem modo)" — paper × live-dry não dá para
+  distinguir no registro velho. No automático o diagnóstico é da rodada
+  (modo único) e o rótulo mostra o modo; em live real o valor é só o PnL
+  real confirmado.
+- **Limpar histórico** (botão em cada aba, com confirmação): arquiva,
+  **nunca deleta** — dossiês fechados/cancelados e transações vão para
+  `data-manual/arquivo/<data-hora>/`, journals/state do automático para
+  `data-scanner-shadow/arquivo/<data-hora>/`. Slot aberto, posição viva e
+  forward pendente são preservados (o ack/resposta diz quantos). Manual
+  rodando: limpeza vai por comando ao executor; parado: a UI arquiva
+  direto e zera o persistido (boot não recria histórico). Automático: só
+  com a rodada parada. Depois de limpar, diagnóstico zera e as listas de
+  transações/eventos esvaziam.
