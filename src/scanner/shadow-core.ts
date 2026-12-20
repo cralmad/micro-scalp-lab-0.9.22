@@ -354,6 +354,7 @@ export interface EvictionInput {
   verdict: OpportunityVerdict | null;
   candles: Candle1m[];
   state: WatchState;
+  cheapScore?: number;
 }
 
 export const MIN_DWELL_MS = 180_000;
@@ -388,7 +389,12 @@ export function evictionReason(t: EvictionInput): string | null {
     m.amplitudePct < 4
   )
     return "lateral_amplitude_colapsada";
-  if (!t.everHot && dwellMs >= MAX_WATCH_WITHOUT_HOT_MS)
+  // cheapScore alto = volume vivo, só falta dip/direção: expulsar em
+  // 5min joga fora a oportunidade que está formando (e/opt ciclo2:
+  // cheapScore 83, +28,5% 5m, expulso 5min_sem_hot). Dwell 12min p/
+  // score>=70; calmo continua saindo em 5.
+  const maxWithoutHot = (t.cheapScore ?? 0) >= 70 ? 720_000 : MAX_WATCH_WITHOUT_HOT_MS;
+  if (!t.everHot && dwellMs >= maxWithoutHot)
     return "5min_sem_hot";
   return null;
 }

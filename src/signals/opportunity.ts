@@ -211,8 +211,17 @@ export function evaluateOpportunity(
         `amplitude ${amplitudePct.toFixed(1)}% < ${cfg.minAmplitudePct}% (sem oscilação frenética)`
       );
     const profNow = classifyProfile({ amplitudePct, range10Pct, vol10Usd: vol10 });
-    const minDip =
-      profNow === "frenetico" ? Math.min(cfg.minMicroDipPct, 6) : cfg.minMicroDipPct;
+    // Momentum vivo (padrão Adriano FIDO/FuckDario/e/opt): tendência
+    // 15m forte + 5m a favor + amplitude frenética + eficiência alta =
+    // entrar na oscilação, não esperar dip de 12% que só vem no
+    // colapso. Dip mínimo 2% evita comprar o tick exato do topo;
+    // pos até 0,9 porque momentum vive perto do topo por definição.
+    const momentumVivo =
+      profNow === "frenetico" && vol10 >= cfg.minVol10Usd &&
+      amplitudePct >= 6 && (trend15Pct ?? 0) > 20 && trend5Pct > 0 &&
+      efficiency3 >= 0.3;
+    const minDip = momentumVivo ? 2
+      : profNow === "frenetico" ? Math.min(cfg.minMicroDipPct, 6) : cfg.minMicroDipPct;
     if (microDip3Pct < minDip)
       fails.push(
         `micro-dip3 ${microDip3Pct.toFixed(1)}% < ${minDip}% (chasing topo local, perfil ${profNow})`
@@ -221,8 +230,8 @@ export function evaluateOpportunity(
       fails.push(
         `micro-dip3 ${microDip3Pct.toFixed(1)}% > ${cfg.maxMicroDipPct}% (colapso)`
       );
-    const maxPos =
-      profNow === "frenetico" && (trend15Pct ?? 0) > 20
+    const maxPos = momentumVivo ? 0.9
+      : profNow === "frenetico" && (trend15Pct ?? 0) > 20
         ? Math.max(cfg.maxPosInRange, 0.8)
         : cfg.maxPosInRange;
     if (posInRange > maxPos)

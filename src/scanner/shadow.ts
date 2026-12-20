@@ -766,7 +766,11 @@ export async function runScannerShadow(
     // trending Gecko e de boosts (POSEIDON/OPENAI invisível nas duas,
     // presente aqui, 2026-12-19). Mint entra no batch Dex abaixo.
     const jupiterMints: string[] = [];
-    for (const ep of ["toporganicscore/5m", "toptraded/5m"]) {
+    // 1h também: token com volH1 forte e volM5 ainda modesto (GLOPSICLE
+    // 2026-12-20: volH1 US$34,6k chgH1 +261% volM5 US$2,1k) não entra
+    // em top 5m nem boosts/profiles/trending5m — invisível p/ o
+    // Discovery. Listas 1h custam dexBudget, não Gecko.
+    for (const ep of ["toporganicscore/5m", "toptraded/5m", "toporganicscore/1h", "toptraded/1h", "recent"]) {
       const data = await fetchJson(
         `https://lite-api.jup.ag/tokens/v2/${ep}`, dexBudget, `jupiter/${ep}`
       );
@@ -825,6 +829,7 @@ export async function runScannerShadow(
     const geckoSources: [string, number][] = [
       ["new_pools", 3],
       ["trending_pools?duration=5m", cfg.geckoDiscoveryPages],
+      ["trending_pools?duration=1h", 1],
       ["pools", 1],
     ];
     for (const [source, pages] of geckoSources) {
