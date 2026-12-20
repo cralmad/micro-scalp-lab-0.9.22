@@ -240,6 +240,12 @@ assert.ok(trapVeto({ ...vetoBase, devBalancePct: 25 }));
 assert.ok(trapVeto({ ...vetoBase, profile: "fluxo", vol10Usd: 500_000, organicScore: 0 }));
 assert.ok(trapVeto({ ...vetoBase, profile: "nascimento", organicScore: null }));
 assert.equal(trapVeto({ ...vetoBase, profile: "frenetico", vol10Usd: 500_000, organicScore: 0 }), null);
+// Janela rápida FIDO: organic zero+wash em fluxo com amplitude grande
+// e volume vivo NÃO veta (exposição de segundos); amplitude pequena
+// ou volume decaindo veta (exposição longa em ratoeira).
+assert.equal(trapVeto({ ...vetoBase, profile: "fluxo", vol10Usd: 500_000, organicScore: 0, amplitudePct: 18, volAccel3m: 1.2 }), null);
+assert.ok(trapVeto({ ...vetoBase, profile: "fluxo", vol10Usd: 500_000, organicScore: 0, amplitudePct: 1.7, volAccel3m: 1.2 }));
+assert.ok(trapVeto({ ...vetoBase, profile: "fluxo", vol10Usd: 500_000, organicScore: 0, amplitudePct: 18, volAccel3m: 0.3 }));
 // Wash não ranqueia no topo do Discovery.
 assert.ok(cheapScore({ liquidityUsd: 25_000, volumeM5Usd: 100_000, buysM5: 600, sellsM5: 500, priceChangeM5Pct: 5 })
   < cheapScore({ liquidityUsd: 80_000, volumeM5Usd: 40_000, buysM5: 300, sellsM5: 250, priceChangeM5Pct: 5 }));

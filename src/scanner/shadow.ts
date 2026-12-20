@@ -866,12 +866,16 @@ export async function runScannerShadow(
       mintAuthorityActive: auth.mint, freezeAuthorityActive: auth.freeze,
       liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
       profile: signalProfile, jupiterSus, topHoldersPct, devBalancePct, organicScore,
+      amplitudePct: verdict.metrics.amplitudePct,
+      volAccel3m: verdict.metrics.volAccel3m,
     });
     if (veto) {
       journal("trap_veto", {
         symbol: token.symbol, mint: token.mint, pool: token.pool,
         profile: signalProfile, reason: veto,
         topHoldersPct, devBalancePct, organicScore,
+        amplitudePct: verdict.metrics.amplitudePct,
+        volAccel3m: verdict.metrics.volAccel3m,
       });
       token.cooldownUntilMs = Date.now() + 30 * 60_000;
       return;
@@ -881,6 +885,7 @@ export async function runScannerShadow(
       liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
       amplitudePct: verdict.metrics.amplitudePct, profile: signalProfile, jupiterSus, baseLotSol: cfg.baseLotSol, topHoldersPct, devBalancePct, organicScore,
       quoteSymbol: token.quoteSymbol,
+      volAccel3m: verdict.metrics.volAccel3m,
     });
     // TP/SL por perfil da oportunidade (Adriano): fluxo paga TP curto
     // repetido; nascimento precisa TP largo p/ movimento grande e SL

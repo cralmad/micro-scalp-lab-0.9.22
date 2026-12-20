@@ -572,6 +572,8 @@ export function assessRisk(input: {
   organicScore?: number | null;
   /** Quote do pool principal; não-SOL = rota multi-hop + quote volátil. */
   quoteSymbol?: string;
+  /** Aceleração de volume 3m: janela rápida exige volume vivo. */
+  volAccel3m?: number | null;
 }): RiskAssessment {
   const factors: string[] = [];
   let score = 0;
@@ -607,6 +609,11 @@ export function assessRisk(input: {
   if (washLike && input.organicScore != null && input.organicScore < 10) {
     score = Math.max(score, 5);
     factors.push("organic_zero_mais_wash_extremo");
+    // Janela rápida (FIDO): amplitude grande + volume vivo permite
+    // trade de segundos mesmo em ratoeira — extremo já impõe lote
+    // mínimo e exposição máxima de 3min.
+    if (input.amplitudePct >= 8 && input.volAccel3m != null && input.volAccel3m >= 0.7)
+      factors.push("janela_rapida_amplitude_volume_vivo");
   }
   // Audit indisponível não é audit limpo: desconhecido penaliza.
   if (input.organicScore == null) { score += 2; factors.push("audit_jupiter_indisponivel"); }
@@ -642,6 +649,9 @@ export function trapVeto(input: {
   topHoldersPct?: number | null;
   devBalancePct?: number | null;
   organicScore?: number | null;
+  /** Amplitude média do candle % e aceleração de volume 3m. */
+  amplitudePct?: number | null;
+  volAccel3m?: number | null;
 }): string | null {
   if (input.jupiterSus) return "suplantador_jupiter_isSus";
   if (input.freezeAuthorityActive) return "freeze_authority_ativa_honeypot";
@@ -653,12 +663,21 @@ export function trapVeto(input: {
   // Perfis aprovados só por volume Dex (fluxo/nascimento): volume é
   // falsificável por wash. Organic zero + wash drenou 2× em
   // 2026-12-19; audit indisponível não aprova perfil de volume.
+  // MAS risco = bandeira × exposição (demonstração FIDO 2026-12-19:
+  // organic zero, amplitude 18-34%, trade manual +0,00596 SOL em 76s,
+  // drenou 4min depois da saída): amplitude grande + volume vivo =
+  // TP em segundos, janela da armadilha aberta — entra extremo com
+  // time-stop curto. Veto só quando oscilação pequena ou volume
+  // decaindo obrigam exposição longa (OSTR escada ampl 1,7%).
   const volumeProfile = input.profile === "fluxo" || input.profile === "nascimento";
   const washLike = input.liquidityUsd > 0 && input.vol10Usd / input.liquidityUsd > 2;
+  const fastWindow =
+    (input.amplitudePct ?? 0) >= 8 &&
+    input.volAccel3m != null && input.volAccel3m >= 0.7;
   if (volumeProfile && input.organicScore == null)
     return "audit_indisponivel_perfil_volume";
-  if (volumeProfile && washLike && input.organicScore != null && input.organicScore < 10)
-    return "organic_zero_mais_wash_perfil_volume";
+  if (volumeProfile && washLike && input.organicScore != null && input.organicScore < 10 && !fastWindow)
+    return "organic_zero_mais_wash_sem_janela_rapida";
   return null;
 }
 
