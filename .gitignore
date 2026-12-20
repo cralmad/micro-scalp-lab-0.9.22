@@ -14,3 +14,4 @@ data-scanner-shadow/
 id.json
 keypair.json
 data-paper-*/
+replay/candles/
