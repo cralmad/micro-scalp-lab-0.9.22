@@ -95,7 +95,7 @@ const summary = await runScannerShadow({
     Math.max(1, Math.floor(num("SCAN_WATCHLIST", 12, arg("--watchlist"))))
   ),
   discoveryMs: Math.max(15_000, num("SCAN_DISCOVERY_MS", 120_000)),
-  dexPollMs: Math.max(5_000, num("SCAN_DEX_POLL_MS", 10_000)),
+  dexPollMs: Math.max(5_000, num("SCAN_DEX_POLL_MS", 5_000)), // 5s: preço de slot/decisão 2x fresco; orçamento Dex 30/min comporta (poll 12/min + discovery ~3/min)
   candleMs: Math.max(20_000, num("SCAN_CANDLE_MS", 150_000)),
   hotCandleMs: Math.max(15_000, num("SCAN_HOT_CANDLE_MS", 45_000)),
   geckoBudgetPerMin: Math.max(1, num("SCAN_GECKO_BUDGET_PER_MIN", 10)),

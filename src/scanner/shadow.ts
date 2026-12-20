@@ -206,6 +206,8 @@ export async function runScannerShadow(
     balBeforeRaw?: string; liveDryRun?: boolean;
   }
   const slots = new Map<string, Slot>();
+  /** TPs por mint na rodada: janela exaurida após repetição. */
+  const tpCountByMint = new Map<string, number>();
   /** Vendas live em voo: o processo só encerra depois de todas resolverem. */
   const pendingLiveSells = new Set<Promise<void>>();
   const sellingMints = new Set<string>();
@@ -295,6 +297,13 @@ export async function runScannerShadow(
       // Guarda pós-entrada: TP/SL só com preço fresco e idade mínima,
       // senão divergência feed×fill dispara saída instantânea (copycat
       // OSTR 2026-12-19: TP idade 0, real negativo).
+      // Sem tração = tese errada: 40s-2min e já -2% sem recuperar, sair
+      // antes do SL cheio (ciclo 0/5: entry_invalidated mediano -6%
+      // decisão; Adriano corta perda ~-2% olhando o tick). Fluxo/
+      // capitulação têm tese de grind/repique e ficam fora.
+      else if (ageMin * 60 >= 40 && ageMin <= 2 && priceAgeMs <= 30_000 && pnlPct <= -2 &&
+        (slot.profile === "nascimento" || slot.profile === "frenetico" || slot.profile === "oscilante"))
+        reason = "sem_tracao_saida_rapida";
       else if (ageMin * 60 >= 20 && priceAgeMs <= 30_000 && pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
       else if (ageMin * 60 >= 20 && priceAgeMs <= 30_000 && pnlPct >= Math.max(slot.tpPct - Math.floor(ageMin / 3) * 0.5, 1)) reason = "take_profit";
       else if (ageMin >= 30) reason = "exposicao_maxima_30min";
@@ -325,6 +334,7 @@ export async function runScannerShadow(
       // entrada (OSTR escada 2026-12-19).
       const fastReentry = slot.risk.factors.includes("janela_rapida_amplitude_volume_vivo")
         || slot.profile === "nascimento";
+      if (reason === "take_profit") tpCountByMint.set(slot.mint, (tpCountByMint.get(slot.mint) ?? 0) + 1);
       if (token) token.cooldownUntilMs = nowMs + (reason === "take_profit" && (slot.risk.tier === "baixo" || slot.risk.tier === "medio" || fastReentry) ? 60_000 : slot.risk.reentryCooldownMin * 60_000);
       journal("slot_released", {
         symbol: slot.symbol, mint: slot.mint, pool: slot.pool, profile: slot.profile,
@@ -729,6 +739,7 @@ export async function runScannerShadow(
       token.liquiditySource = c.source;
       token.peakLiquidityUsd = c.liquidityUsd;
     }
+    if (c.poolCreatedAtMs) token.poolCreatedAtMs = c.poolCreatedAtMs;
     token.source = c.source;
     token.symbol = c.symbol;
     token.pool = c.pool;
@@ -881,7 +892,7 @@ export async function runScannerShadow(
     // risk avaliam como sempre.
     for (const token of watch.values()) {
       if (slots.has(token.mint)) continue;
-      if (!nascimentoProfile(token.flow, token.liquidityUsd)) continue;
+      if (!nascimentoProfile(token.flow, token.liquidityUsd, token.poolCreatedAtMs, nowMs)) continue;
       const stale = !token.verdict || nowMs - token.lastCandleFetchAtMs > 90_000;
       if (!stale) continue;
       token.verdict = evaluateOpportunity(token.candles, token.flow, cfg.opportunity);
@@ -912,7 +923,7 @@ export async function runScannerShadow(
     if (!verdict) return;
     const alt = verdict.pass ? null
       : alternativeProfile(verdict.metrics)
-        ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
+        ?? (nascimentoProfile(token.flow, token.liquidityUsd, token.poolCreatedAtMs, nowMs) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
     if (pastDeadline || targetReached || sellingMints.has(token.mint) || quarantinedMints.has(token.mint)) return; // sem entradas novas / venda em voo
     checkMuseControl();
@@ -943,11 +954,56 @@ export async function runScannerShadow(
       return;
     }
     const signalProfile = alt ?? verdict.profile;
+    if (nowMs < token.cooldownUntilMs) return; // antes dos bloqueios: sem spam de journal a cada dexPoll
+    // Direção no nascimento (ciclo R2 2026-12-20: 5/5 entradas nascimento,
+    // trend1 negativa em todas com candle; perdas entraram com posRange
+    // 0,3-0,6 caindo — faca caindo/topinho — e o único TP foi dip fundo
+    // posRange 0,1). Checklist Adriano: tendência 1/5/15 antes de entrar;
+    // 1min contra só com dip fundo de capitulação, senão aguarda direção.
+    // Sem candles, só janela rápida proxy |chgM5|>=8% (pool novo explosivo
+    // tipo PQAI); sem isso é cegueira de fetch, não oportunidade — espera
+    // o candle em vez de entrar lote cheio sem amplitude/trend (R2 trade1:
+    // amplitude 0, SL piso, -10,55% decisão).
+    {
+      const m = verdict.metrics;
+      const chgM5 = token.flow.priceChangeM5Pct ?? 0;
+      const semCandleCego = signalProfile === "nascimento" && m.candles === 0 && Math.abs(chgM5) < 8;
+      // Nascimento: trend1 contra só em dip fundo. Demais perfis: dip é a
+      // tese (micro-dip), mas trend1 < -4% é queda em curso, não dip —
+      // LAMPORT frenético R5 entrou trend1 -6,6% pos0,58 e stopou -7,8%.
+      const facaCaindo = m.candles > 0 && (
+        (m.posInRange > 0.25 &&
+          (signalProfile === "nascimento" ? m.trend1Pct < 0 : m.trend1Pct < -4)) ||
+        // Frenético é momentum: trend1 < -4% é capitulação, não janela
+        // frenética, mesmo no fundo do range (RENTR R10 trend1 -9,8%
+        // pos0,11 invalidado em 20s; LAMPORT R5 trend1 -6,6% stop;
+        // win frenético LAMPORT trend1 +3,4%). Oscilante mantém dip.
+        (signalProfile === "frenetico" && m.trend1Pct < -4));
+      // Nascimento no topo do range = chasing pós-explosão (ciclo R1-R6:
+      // nascimento pos>0,65 foram 3/3 perdas entry_invalidated/stop, wins
+      // nascimento todos pos<=0,42). Frenético com tendência viva mantém
+      // exceção (LAMPORT TP pos0,78 trend15 +74%).
+      const topoNascimento = signalProfile === "nascimento" && m.candles > 0 && m.posInRange > 0.6;
+      // Janela exaurida: >=2 TP no mesmo token na rodada e trend1 já
+      // negativo = repetição virou colapso (DECLAUDE R12: 2 TP, reentrada
+      // oscilante trend1 -0,36% invalidada -20% em 33s, -0,008266 SOL
+      // auditado apagou os TPs). Trend1 positivo mantém repetição.
+      const janelaExaurida = (tpCountByMint.get(token.mint) ?? 0) >= 2 && m.candles > 0 && m.trend1Pct < 0;
+      if (semCandleCego || facaCaindo || topoNascimento || janelaExaurida) {
+        journal("entrada_bloqueada_direcao", {
+          symbol: token.symbol, mint: token.mint, profile: signalProfile,
+          motivo: semCandleCego ? "sem_candle_sem_janela" : topoNascimento ? "nascimento_topo_range" : janelaExaurida ? "janela_exaurida_pos_tp" : "trend1_contra_pos_alta",
+          trend1Pct: m.trend1Pct, trend5Pct: m.trend5Pct, trend15Pct: m.trend15Pct,
+          posInRange: m.posInRange, candles: m.candles, chgM5Pct: chgM5,
+        });
+        token.cooldownUntilMs = nowMs + 60_000;
+        return;
+      }
+    }
     // candleTs=0 = verdict sintético sem candles (nascimento): não
     // bloquear pelo cache de candle, o throttle é o lastGateAtMs.
     if (verdict.candleTs > 0 && token.lastGateCandleTs === verdict.candleTs) return;
     if (nowMs - token.lastGateAtMs < GATE_MIN_INTERVAL_MS) return;
-    if (nowMs < token.cooldownUntilMs) return;
     token.lastGateCandleTs = verdict.candleTs;
     token.lastGateAtMs = nowMs;
     summary.gateAttempts++;
@@ -1105,12 +1161,16 @@ export async function runScannerShadow(
     // TP/SL por perfil da oportunidade (Adriano): fluxo paga TP curto
     // repetido; nascimento precisa TP largo p/ movimento grande e SL
     // apertado; capitulação/frenético cortam rápido.
+    // TP curto estilo Adriano (realiza +1 a 2,5% líquido e reentra):
+    // ciclo 0/5 nascimento TP5 virava espera — 4 TP +0,0051 vs 14 perdas
+    // -0,0308 no perfil. Amplitude 8-18% paga TP curto repetido; TP
+    // largo só compra gap contra. Drag entra no gatilho (tpPct final).
     const profileTpSl: Record<string, { tp: number; sl: number }> = {
       fluxo: { tp: 2, sl: 3 },
-      nascimento: { tp: 5, sl: 3 },
-      capitulacao: { tp: 3, sl: 3 },
-      frenetico: { tp: 3, sl: 4 },
-      oscilante: { tp: 2.5, sl: 3.5 },
+      nascimento: { tp: 2.5, sl: 3 },
+      capitulacao: { tp: 2.5, sl: 3 },
+      frenetico: { tp: 2, sl: 4 },
+      oscilante: { tp: 2, sl: 3.5 },
       calmo: { tp: 2, sl: 3 },
     };
     const tpsl = profileTpSl[signalProfile] ?? { tp: verdict.takeProfitPct, sl: verdict.stopLossPct };
@@ -1137,6 +1197,52 @@ export async function runScannerShadow(
         symbol: token.symbol, mint: token.mint,
         motivo: stopped ? "parada" : Date.now() < musePausedUntilMs ? "pausa_muse" : "veto_muse",
       });
+      return;
+    }
+    // Gate econômico (rodada ciclo R1 2026-12-20: Σ pnlReal ≈ 0 e o rent
+    // fixo comeu a rodada; lote extremo 0,0094 SOL c/ TP 2,5% tinha alvo
+    // bruto 0,00011 SOL contra rent 0,000787 — prejuízo por construção,
+    // mesmo com TP perfeito). Alvo bruto (lote × TP efetivo do tier) tem
+    // que cobrir os custos fixos estimados (rent ATA + fees), senão
+    // não entra: risco regula lote, mas lote abaixo do econômico é veto
+    // de matemática, não de oportunidade.
+    // Rent real pelo programa do mint (auth já lido): assumir SPL
+    // 0,002039 p/ todo mint não-pump bloqueou nascimento novo legítimo
+    // (TPB R4: alvo 0,0025 barrado por rent presumido). Fator 1,0x:
+    // alvo bruto >= custos fixos é o mínimo matemático; 1,5x zerou a
+    // rodada R4 (0 trades/30min) — TP com overshoot cobre a folga.
+    // Sem candles não há amplitude/trend p/ calibrar lote: teto metade
+    // do lote base (R13: DECLAUDE/RENTR nascimento sem candle lote
+    // 0,041/0,05, SL piso, saídas -7,3%/-4,8% decisão).
+    if ((token.verdict?.metrics.candles ?? 0) === 0) risk.lotSol = Math.min(risk.lotSol, (cfg.baseLotSol ?? 0.05) * 0.5);
+    const rentEstSol = token.mint.endsWith("pump") ||
+      auth.program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" ? 0.000767 : 0.002039;
+    const fixedCostSol = rentEstSol + 0.00004;
+    const tpRiskMultPre = risk.tier === "extremo" ? 0.45 : risk.tier === "alto" ? 0.6 : 1;
+    const targetGrossSol = risk.lotSol * (tpsl.tp * tpRiskMultPre) / 100;
+    // Lote mínimo econômico: se falta pouco (<=25% do lote do tier e
+    // <= lote base), sobe o lote até o alvo cobrir o fixo em vez de
+    // descartar a oportunidade (R8: POOP alto lote 0,025 alvo 0,00075
+    // vs fixo 0,000807 — barrado por 7%). Extremo longe do mínimo
+    // continua bloqueado: risco não sobe 4x por economia.
+    if (targetGrossSol < fixedCostSol) {
+      const neededLotSol = fixedCostSol / ((tpsl.tp * tpRiskMultPre) / 100);
+      if (neededLotSol <= risk.lotSol * 1.25 && neededLotSol <= (cfg.baseLotSol ?? 0.05)) {
+        journal("entrada_lote_economico", {
+          symbol: token.symbol, mint: token.mint, profile: signalProfile,
+          riskTier: risk.tier, lotFromSol: risk.lotSol, lotToSol: neededLotSol,
+          targetGrossSol, fixedCostSol,
+        });
+        risk.lotSol = neededLotSol;
+      }
+    }
+    if (risk.lotSol * (tpsl.tp * tpRiskMultPre) / 100 < fixedCostSol) {
+      journal("entrada_bloqueada_economia", {
+        symbol: token.symbol, mint: token.mint, profile: signalProfile,
+        riskTier: risk.tier, lotSol: risk.lotSol, tpProfilePct: tpsl.tp,
+        targetGrossSol, fixedCostSol,
+      });
+      token.cooldownUntilMs = Date.now() + 60_000;
       return;
     }
     entriesInFlight++;
@@ -1282,6 +1388,8 @@ export async function runScannerShadow(
       slPct, slProfilePct: tpsl.sl, amplitudePct: verdict.metrics.amplitudePct,
       amplitude3Pct: verdict.metrics.amplitude3Pct, amplitudeSlPct: amplitudeSl,
       tpPct: tpPctNet, tpProfilePct: tpsl.tp, dragPct,
+      poolAgeMin: token.poolCreatedAtMs ? Math.round((Date.now() - token.poolCreatedAtMs) / 60_000) : null,
+      mintProgram: auth.program ?? null, rentEstSol,
       slotsUsed: slots.size,
     });
     journal("would_enter", {

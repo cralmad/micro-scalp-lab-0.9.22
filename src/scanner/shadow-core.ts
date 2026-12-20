@@ -26,6 +26,8 @@ export interface Candidate {
   liquidityUsd: number;
   flow: DexFlowStats;
   cheapScore: number;
+  /** Criação do pool (Dex pairCreatedAt / Gecko pool_created_at); null = fonte não informou. */
+  poolCreatedAtMs?: number | null;
   discoveredAtMs: number;
   lastSeenAtMs: number;
 }
@@ -92,6 +94,7 @@ interface DexPair {
     h1?: { buys?: number; sells?: number };
   };
   priceChange?: { m5?: number; h1?: number };
+  pairCreatedAt?: number;
 }
 
 const numOrNull = (v: unknown): number | null => {
@@ -151,6 +154,7 @@ export function candidatesFromDexPairs(
         sellsM5: flow.sellsM5,
         priceChangeM5Pct: flow.priceChangeM5Pct,
       }),
+      poolCreatedAtMs: numOrNull(raw.pairCreatedAt),
       discoveredAtMs: opts.nowMs,
       lastSeenAtMs: opts.nowMs,
     };
@@ -178,6 +182,7 @@ interface GeckoPool {
       h1?: { buys?: number; sells?: number };
     };
     price_change_percentage?: { m5?: string; h1?: string };
+    pool_created_at?: string;
   };
   relationships?: {
     base_token?: { data?: { id?: string } };
@@ -241,6 +246,7 @@ export function candidatesFromGeckoPools(
         sellsM5: flow.sellsM5,
         priceChangeM5Pct: flow.priceChangeM5Pct,
       }),
+      poolCreatedAtMs: a.pool_created_at ? Date.parse(a.pool_created_at) || null : null,
       discoveredAtMs: opts.nowMs,
       lastSeenAtMs: opts.nowMs,
     };
@@ -295,13 +301,17 @@ export type AlternativeProfile = "fluxo" | "capitulacao";
 export function alternativeProfile(
   m: OpportunityVerdict["metrics"]
 ): AlternativeProfile | null {
+  // Ciclo 0/5 (2026-12-20): fluxo NUNCA entrou (0/29 trades) com vol10>=30k
+  // + efficiency>=0,35 + pos>=0,6 — critério de grind perfeito que o
+  // mercado real raramente entrega junto. Afrouxado p/ volume vivo de
+  // verdade sem premiar wash: buyPressure/trend15 seguem obrigatórios.
   if (
-    m.vol10Usd >= 30_000 &&
+    m.vol10Usd >= 18_000 &&
     m.trend5Pct >= 0 &&
     m.trend15Pct !== null && m.trend15Pct >= 0 &&
-    m.posInRange >= 0.6 &&
-    m.amplitudePct <= 4 &&
-    m.efficiency3 >= 0.35 &&
+    m.posInRange >= 0.5 &&
+    m.amplitudePct <= 5 &&
+    m.efficiency3 >= 0.25 &&
     m.buyPressureM5 !== null && m.buyPressureM5 >= 0.52
   )
     return "fluxo";
@@ -347,7 +357,9 @@ export interface EvictionInput {
 }
 
 export const MIN_DWELL_MS = 180_000;
-export const MAX_WATCH_WITHOUT_HOT_MS = 600_000;
+// 5min sem HOT expulsa (era 10): R7 teve reservatório 40 e só 5 rotações
+// em 30min, watchlist calmo ocupando vaga de oportunidade nova.
+export const MAX_WATCH_WITHOUT_HOT_MS = 300_000;
 
 /**
  * Motivo de expulsão da watchlist, ou null p/ manter. Morte evidente
@@ -377,7 +389,7 @@ export function evictionReason(t: EvictionInput): string | null {
   )
     return "lateral_amplitude_colapsada";
   if (!t.everHot && dwellMs >= MAX_WATCH_WITHOUT_HOT_MS)
-    return "10min_sem_hot";
+    return "5min_sem_hot";
   return null;
 }
 
@@ -389,7 +401,7 @@ export function shouldReplace(
   worst: { cheapScore: number; enteredWatchAtMs: number; state: WatchState },
   challenger: { cheapScore: number },
   nowMs: number,
-  marginPct = 25
+  marginPct = 15
 ): boolean {
   if (worst.state === "HOT" || worst.state === "COOLDOWN") return false;
   if (nowMs - worst.enteredWatchAtMs < MIN_DWELL_MS) return false;
@@ -735,7 +747,14 @@ export function slByAmplitude(profileSlPct: number, amplitudePct: number): numbe
 export function nascimentoProfile(flow: {
   volumeM5Usd: number | null; buysM5: number | null; sellsM5: number | null;
   priceChangeM5Pct: number | null;
-}, liquidityUsd: number): boolean {
+}, liquidityUsd: number, poolCreatedAtMs?: number | null, nowMs = Date.now()): boolean {
+  // Nascimento é pool NOVO (PQAI/Banthropic: minutos). Sem idade, token
+  // velho wash (Claudn't/INSTAR, pool de ontem) reentrava como nascimento
+  // rodada após rodada e perdia (ciclo R1-R3b 2026-12-20: 9 entradas
+  // nascimento nesses dois mints, líquido fortemente negativo). Pool
+  // velho cai p/ perfis de verdict (oscilante/frenético/fluxo) com gates
+  // próprios. Idade desconhecida não bloqueia (fonte sem o campo).
+  if (poolCreatedAtMs && nowMs - poolCreatedAtMs > 45 * 60_000) return false; // ciclo 0/5: nascimento 18/29 trades, fonte de perda; só pool realmente novo
   const vol = flow.volumeM5Usd ?? 0;
   const buys = flow.buysM5 ?? 0, sells = flow.sellsM5 ?? 0;
   const txns = buys + sells;

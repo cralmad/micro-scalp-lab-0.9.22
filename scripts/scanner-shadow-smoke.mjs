@@ -82,7 +82,7 @@ assert.equal(
 );
 assert.equal(
   evictionReason({ ...base, enteredWatchAtMs: now - 700_000 }),
-  "10min_sem_hot"
+  "5min_sem_hot"
 );
 assert.equal(
   evictionReason({ ...base, enteredWatchAtMs: now - 700_000, state: "HOT" }),
@@ -91,8 +91,8 @@ assert.equal(
 
 // Substituição por mérito: margem + dwell + nunca HOT.
 const worst = { cheapScore: 40, enteredWatchAtMs: now - 200_000, state: "WATCH" };
-assert.equal(shouldReplace(worst, { cheapScore: 49 }, now), false);
-assert.equal(shouldReplace(worst, { cheapScore: 50 }, now), true);
+assert.equal(shouldReplace(worst, { cheapScore: 45 }, now), false);
+assert.equal(shouldReplace(worst, { cheapScore: 46 }, now), true);
 assert.equal(shouldReplace({ ...worst, state: "HOT" }, { cheapScore: 99 }, now), false);
 assert.equal(
   shouldReplace({ ...worst, enteredWatchAtMs: now - 60_000 }, { cheapScore: 99 }, now),
