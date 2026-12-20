@@ -658,7 +658,8 @@ export function assessRisk(input: {
   const tier = score <= 0 ? "baixo" : score <= 2 ? "medio" : score <= 4 ? "alto" : "extremo";
   const base = input.baseLotSol && input.baseLotSol > 0 ? input.baseLotSol : 0.10;
   const table = {
-    baixo:   { lotSol: base * 1.5, maxExposureMin: 15, reentryCooldownMin: 2 },
+    // baixo 1,2x (era 1,5x: tiro3b lote 0,109 gap -12% = -0,013 SOL)
+    baixo:   { lotSol: base * 1.2, maxExposureMin: 15, reentryCooldownMin: 2 },
     medio:   { lotSol: base,       maxExposureMin: 10, reentryCooldownMin: 5 },
     alto:    { lotSol: base * 0.5, maxExposureMin: 6,  reentryCooldownMin: 10 },
     extremo: { lotSol: base * 0.3, maxExposureMin: 3,  reentryCooldownMin: 15 },

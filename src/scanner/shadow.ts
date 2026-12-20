@@ -987,7 +987,10 @@ export async function runScannerShadow(
         // frenética, mesmo no fundo do range (RENTR R10 trend1 -9,8%
         // pos0,11 invalidado em 20s; LAMPORT R5 trend1 -6,6% stop;
         // win frenético LAMPORT trend1 +3,4%). Oscilante mantém dip.
-        (signalProfile === "frenetico" && m.trend1Pct < -4));
+        (signalProfile === "frenetico" && m.trend1Pct < -4) ||
+        // Oscilante dip com trend5 em colapso = faca, nao dip (e/opt
+        // tiro3b: trend5 -11,5% dip18% entrou e fez -12% em 53s).
+        (signalProfile === "oscilante" && m.trend5Pct < -8));
       // Nascimento no topo do range = chasing pós-explosão (ciclo R1-R6:
       // nascimento pos>0,65 foram 3/3 perdas entry_invalidated/stop, wins
       // nascimento todos pos<=0,42). Frenético com tendência viva mantém
@@ -1044,7 +1047,11 @@ export async function runScannerShadow(
             if (decimals != null) {
               const priceUsd = usdValue / (out / 10 ** decimals);
               if (Number.isFinite(priceUsd) && priceUsd > 0)
-                swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: usdValue, kind: "buy" } as any;
+                // volume do gate = volume real do token (flow m5), não o
+                // tamanho da quote de 0,01 SOL (~US$0,60): com usdValue o
+                // fallback era sempre rejeitado swap_volume_baixo_1usd
+                // (MUSK1000 tiro3 ciclo2) — fallback morto por construção.
+                swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: token.flow.volumeM5Usd ?? usdValue, kind: "buy" } as any;
             }
           }
         }
@@ -1100,7 +1107,7 @@ export async function runScannerShadow(
       // Frenético/nascimento: swap de 32s já é passado (tiro1: entrada
       // swapAge 32,8s divergência 3,3%, fill +4,5% sobre gate, -3,17%
       // em 54s). Janela viva exige swap fresco.
-      maxAgeMs: signalProfile === "frenetico" || signalProfile === "nascimento" ? 30_000 : undefined,
+      maxAgeMs: 30_000, // tiro3b e/opt oscilante swapAge 33s entrada defasada -12% em 53s
     });
     if (!gate.pass || !swap) {
       summary.gateRejects[gate.reason] =
