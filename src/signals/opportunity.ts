@@ -73,6 +73,8 @@ export interface OpportunityVerdict {
     higherLows: boolean;
     velocity5mPct: number | null;
     amplitudePct: number;
+    /** Amplitude média dos últimos 3 candles: regime atual p/ SL. */
+    amplitude3Pct: number;
     microDip3Pct: number;
     posInRange: number;
     trend1Pct: number;
@@ -114,7 +116,7 @@ export function evaluateOpportunity(
         dipFromHigh10Pct: 0, range10Pct: 0, volAccel1m: null,
         volAccel3m: null, buyPressureM5: null, txnAccel: null,
         greenStreak: 0, higherLows: false, velocity5mPct: null,
-        amplitudePct: 0, microDip3Pct: 0, posInRange: 0,
+        amplitudePct: 0, amplitude3Pct: 0, microDip3Pct: 0, posInRange: 0,
         trend1Pct: 0, trend5Pct: 0, trend15Pct: null, efficiency3: 0,
       },
       stopLossPct: 4,
@@ -177,6 +179,12 @@ export function evaluateOpportunity(
   const amplitudePct =
     last10.reduce((s, c) => s + ((c.high - c.low) / c.close) * 100, 0) /
     last10.length;
+  // Regime atual: média de 10 dilui explosão recente (DECLAUDE
+  // 2026-12-19: candles calmos 2-5%, explosão 14%/candle, SL saiu
+  // pelo piso do perfil e stopou dentro do ruído novo).
+  const amplitude3Pct =
+    tail3.reduce((s, c) => s + ((c.high - c.low) / c.close) * 100, 0) /
+    Math.max(1, tail3.length);
   const high3 = Math.max(...last10.slice(-3).map((c) => c.high));
   const microDip3Pct = (1 - last.close / high3) * 100;
   const posInRange =
@@ -308,6 +316,7 @@ export function evaluateOpportunity(
     higherLows,
     velocity5mPct,
     amplitudePct,
+    amplitude3Pct,
     microDip3Pct,
     posInRange,
     trend1Pct,

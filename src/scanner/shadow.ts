@@ -996,7 +996,15 @@ export async function runScannerShadow(
     // SL pela amplitude real, sem aperto de risco (SANTABALLS 2026-12-19:
     // amplitude 15,5%/candle, SL antigo ~1-2% = stop dentro do ruído).
     // SL mais largo => lote menor proporcional, perda máxima em SOL igual.
-    const slPct = slByAmplitude(tpsl.sl, verdict.metrics.amplitudePct);
+    // Amplitude do regime atual (3 candles) manda sobre a média de 10:
+    // DECLAUDE explodiu de 3% p/ 14%/candle e o SL pelo piso stopou
+    // dentro do ruído novo. Nascimento sem candles: |chgM5|/2 proxy.
+    const amplitudeSl = Math.max(
+      verdict.metrics.amplitudePct,
+      verdict.metrics.amplitude3Pct ?? 0,
+      signalProfile === "nascimento" ? Math.abs(token.flow.priceChangeM5Pct ?? 0) / 2 : 0
+    );
+    const slPct = slByAmplitude(tpsl.sl, amplitudeSl);
     if (slPct > tpsl.sl) risk.lotSol *= tpsl.sl / slPct;
     entriesInFlight++;
     let liveTokensRaw: string | undefined;
@@ -1127,6 +1135,7 @@ export async function runScannerShadow(
       lotSol: risk.lotSol, maxExposureMin: risk.maxExposureMin,
       entryPriceUsd, gatePriceUsd: swap.priceUsd,
       slPct, slProfilePct: tpsl.sl, amplitudePct: verdict.metrics.amplitudePct,
+      amplitude3Pct: verdict.metrics.amplitude3Pct, amplitudeSlPct: amplitudeSl,
       tpPct: tpPctNet, tpProfilePct: tpsl.tp, dragPct,
       slotsUsed: slots.size,
     });
