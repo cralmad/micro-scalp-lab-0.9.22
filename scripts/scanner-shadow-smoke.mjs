@@ -181,9 +181,10 @@ const geckoCands = candidatesFromGeckoPools(
   },
   { minLiquidityUsd: 5_000, minVolumeM5Usd: 1_500, nowMs: now }
 );
-assert.equal(geckoCands.length, 1);
-assert.equal(geckoCands[0].symbol, "GGG");
-assert.equal(geckoCands[0].pool, "poolG1");
+// Quote não-SOL aceito no Gecko (POSEIDON/OPENAI): GGG/SOL e HHH/USDC.
+assert.equal(geckoCands.length, 2);
+assert.ok(geckoCands.some((c) => c.symbol === "GGG" && c.pool === "poolG1" && c.quoteSymbol === "SOL"));
+assert.ok(geckoCands.some((c) => c.symbol === "HHH" && c.quoteSymbol === "USDC"));
 assert.equal(geckoCands[0].source, "gecko");
 
 console.log("scanner-shadow-smoke OK");

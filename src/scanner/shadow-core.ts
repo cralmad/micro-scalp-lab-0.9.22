@@ -20,6 +20,8 @@ export interface Candidate {
   mint: string;
   symbol: string;
   pool: string;
+  /** Quote do pool: nem toda oportunidade é /SOL (POSEIDON/OPENAI). */
+  quoteSymbol?: string;
   priceUsd: number;
   liquidityUsd: number;
   flow: DexFlowStats;
@@ -100,13 +102,17 @@ const numOrNull = (v: unknown): number | null => {
  */
 export function candidatesFromDexPairs(
   pairs: unknown,
-  opts: { minLiquidityUsd: number; minVolumeM5Usd: number; nowMs: number }
+  opts: { minLiquidityUsd: number; minVolumeM5Usd: number; nowMs: number; allowNonSolQuote?: boolean }
 ): Candidate[] {
   if (!Array.isArray(pairs)) return [];
   const best = new Map<string, Candidate>();
   for (const raw of pairs as DexPair[]) {
     if (raw?.chainId !== "solana") continue;
-    if (raw.quoteToken?.symbol !== "SOL") continue;
+    // Discovery por boost/profile: só /SOL (par contra mint boostado
+    // traria o token errado). Poll de token vigiado aceita quote
+    // não-SOL (POSEIDON/OPENAI invisível sem isso, 2026-12-19).
+    if (!opts.allowNonSolQuote && raw.quoteToken?.symbol !== "SOL") continue;
+    if (!raw.quoteToken?.symbol) continue;
     const mint = raw.baseToken?.address?.trim();
     const pool = raw.pairAddress?.trim();
     const priceUsd = Number(raw.priceUsd);
@@ -130,6 +136,7 @@ export function candidatesFromDexPairs(
       mint,
       symbol: raw.baseToken?.symbol?.trim() || mint.slice(0, 6),
       pool,
+      quoteSymbol: raw.quoteToken?.symbol,
       priceUsd,
       liquidityUsd,
       flow,
@@ -193,7 +200,9 @@ export function candidatesFromGeckoPools(
     const a = pool.attributes ?? {};
     const base = tokens.get(pool.relationships?.base_token?.data?.id);
     const quote = tokens.get(pool.relationships?.quote_token?.data?.id);
-    if (quote?.["symbol"] !== "SOL") continue;
+    // Quote não-SOL aceito: pool principal pode ser contra outro token
+    // (POSEIDON/OPENAI); preço/liquidez já vêm em USD do Gecko.
+    if (!quote?.["symbol"]) continue;
     const mint = String(base?.["address"] ?? "").trim();
     const poolAddress = a.address?.trim();
     const priceUsd = Number(a.base_token_price_usd);
@@ -217,6 +226,7 @@ export function candidatesFromGeckoPools(
       mint,
       symbol: String(base?.["symbol"] ?? mint.slice(0, 6)),
       pool: poolAddress,
+      quoteSymbol: String(quote?.["symbol"] ?? "SOL"),
       priceUsd,
       liquidityUsd,
       flow,
@@ -560,6 +570,8 @@ export function assessRisk(input: {
   topHoldersPct?: number | null;
   devBalancePct?: number | null;
   organicScore?: number | null;
+  /** Quote do pool principal; não-SOL = rota multi-hop + quote volátil. */
+  quoteSymbol?: string;
 }): RiskAssessment {
   const factors: string[] = [];
   let score = 0;
@@ -576,6 +588,9 @@ export function assessRisk(input: {
     score += 1; factors.push("fluxo_amplitude_baixa_grind");
   }
   if (input.profile === "capitulacao") { score += 1; factors.push("capitulacao_faca"); }
+  if (input.quoteSymbol && input.quoteSymbol !== "SOL") {
+    score += 1; factors.push(`quote_nao_sol_${input.quoteSymbol}`);
+  }
   if (input.jupiterSus) { score += 3; factors.push("jupiter_sus_suplantador"); }
   // Concentração = risco de dump/drenagem coordenada: regula lote/tempo,
   // não exclui (Adriano: continuar nas oportunidades, gerenciar perfil).

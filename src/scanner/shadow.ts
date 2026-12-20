@@ -496,7 +496,7 @@ export async function runScannerShadow(
     watch.set(c.mint, token);
     latestPrice.set(c.mint, c.priceUsd); latestPriceAtMs.set(c.mint, Date.now());
     journal("watch_in", {
-      symbol: c.symbol, mint: c.mint, pool: c.pool, reason,
+      symbol: c.symbol, mint: c.mint, pool: c.pool, quoteSymbol: c.quoteSymbol, reason,
       cheapScore: c.cheapScore, liquidityUsd: Math.round(c.liquidityUsd),
       volumeM5Usd: Math.round(c.flow.volumeM5Usd ?? 0),
     });
@@ -595,6 +595,7 @@ export async function runScannerShadow(
     token.source = c.source;
     token.symbol = c.symbol;
     token.pool = c.pool;
+    token.quoteSymbol = c.quoteSymbol;
     token.priceUsd = c.priceUsd;
     token.liquidityUsd = c.liquidityUsd;
     token.flow = c.flow;
@@ -613,6 +614,40 @@ export async function runScannerShadow(
         if (t.chainId === "solana" && t.tokenAddress) mints.add(t.tokenAddress);
       }
     }
+    // Jupiter top organic/traded: apresenta oportunidade fora do
+    // trending Gecko e de boosts (POSEIDON/OPENAI invisível nas duas,
+    // presente aqui, 2026-12-19). Mint entra no batch Dex abaixo.
+    const jupiterMints: string[] = [];
+    for (const ep of ["toporganicscore/5m", "toptraded/5m"]) {
+      const data = await fetchJson(
+        `https://lite-api.jup.ag/tokens/v2/${ep}`, dexBudget, `jupiter/${ep}`
+      );
+      if (!Array.isArray(data)) continue;
+      for (const t of data as { id?: string }[]) {
+        if (t.id && !jupiterMints.includes(t.id)) jupiterMints.push(t.id);
+        if (t.id) mints.add(t.id);
+      }
+    }
+    // Dex não precifica pool pump.fun contra quote não-SOL (POSEIDON/
+    // OPENAI sem preço/volume no Dex): mint Jupiter desconhecido busca
+    // pool direto no Gecko, até 5/ciclo p/ não queimar o orçamento.
+    let geckoLookups = 0;
+    for (const mint of jupiterMints) {
+      if (geckoLookups >= 5) break;
+      if (reservoir.has(mint) || watch.has(mint)) continue;
+      geckoLookups++;
+      const data = await fetchJson(
+        `${GT}/networks/solana/tokens/${mint}/pools?page=1&include=base_token,quote_token`,
+        geckoBudget, "gecko/token-pools", 6
+      );
+      if (!data) continue;
+      const cands = candidatesFromGeckoPools(data, {
+        minLiquidityUsd: cfg.minLiquidityUsd,
+        minVolumeM5Usd: cfg.minVolumeM5Usd,
+        nowMs,
+      });
+      for (const c of cands) if (c.mint === mint) mergeCandidate(c, nowMs);
+    }
     const list = [...mints];
     for (let i = 0; i < list.length; i += 30) {
       const batch = list.slice(i, i + 30).join(",");
@@ -625,8 +660,11 @@ export async function runScannerShadow(
         minLiquidityUsd: cfg.minLiquidityUsd,
         minVolumeM5Usd: cfg.minVolumeM5Usd,
         nowMs,
+        allowNonSolQuote: true,
       });
-      for (const c of cands) mergeCandidate(c, nowMs);
+      // Só mints pedidos: par onde o pedido é quote traria base errado.
+      const batchSet = new Set(list.slice(i, i + 30));
+      for (const c of cands) if (batchSet.has(c.mint)) mergeCandidate(c, nowMs);
     }
     // Gecko trending + pools + new_pools: boosts/profiles sozinhos não
     // enchem a watchlist e pool novo explosivo (PQAI, 2026-12-19: volM5
@@ -692,8 +730,11 @@ export async function runScannerShadow(
         minLiquidityUsd: 0,
         minVolumeM5Usd: 0,
         nowMs,
+        allowNonSolQuote: true,
       });
-      for (const c of cands) mergeCandidate(c, nowMs);
+      // Só mints vigiados: par onde o vigiado é quote traria o token
+      // base errado p/ o reservatório.
+      for (const c of cands) if (mints.has(c.mint)) mergeCandidate(c, nowMs);
     }
     for (const f of forwards) {
       const price = latestPrice.get(f.mint);
@@ -839,6 +880,7 @@ export async function runScannerShadow(
       mintAuthorityActive: auth.mint, freezeAuthorityActive: auth.freeze,
       liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
       amplitudePct: verdict.metrics.amplitudePct, profile: signalProfile, jupiterSus, baseLotSol: cfg.baseLotSol, topHoldersPct, devBalancePct, organicScore,
+      quoteSymbol: token.quoteSymbol,
     });
     // TP/SL por perfil da oportunidade (Adriano): fluxo paga TP curto
     // repetido; nascimento precisa TP largo p/ movimento grande e SL
