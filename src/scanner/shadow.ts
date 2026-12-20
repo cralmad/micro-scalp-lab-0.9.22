@@ -1015,7 +1015,9 @@ export async function runScannerShadow(
           trend1Pct: m.trend1Pct, trend5Pct: m.trend5Pct, trend15Pct: m.trend15Pct,
           posInRange: m.posInRange, candles: m.candles, chgM5Pct: chgM5,
         });
-        token.cooldownUntilMs = nowMs + 60_000;
+        // 20s: direção vira em segundos no frenético; 60s perdia a
+        // janela inteira (KIN3TIQ tiro11b pass repetido bloqueado).
+        token.cooldownUntilMs = nowMs + 20_000;
         return;
       }
     }
