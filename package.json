@@ -31,7 +31,9 @@
     "smoke:opportunity": "tsx scripts/opportunity-smoke.mjs",
     "scanner:shadow": "tsx src/scanner-shadow.ts",
     "scanner:validate": "node scripts/scanner-validate-onchain.mjs",
-    "smoke:scanner-shadow": "tsx scripts/scanner-shadow-smoke.mjs"
+    "smoke:scanner-shadow": "tsx scripts/scanner-shadow-smoke.mjs",
+    "smoke:muse-api": "node scripts/muse-api-smoke.mjs",
+    "muse:api": "node scripts/muse-api.mjs"
   },
   "engines": {
     "node": ">=20"

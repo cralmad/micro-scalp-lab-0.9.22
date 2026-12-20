@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { authorizeUiRequest, SECURITY_HEADERS, validateBind } from "./security.js";
+import { createMuseApi } from "./muse-api.js";
 
 loadEnv();
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -19,9 +20,15 @@ const root = join(__dirname, "..");
 const PORT = Number(process.env.UI_PORT || 8787);
 const HOST = process.env.UI_HOST || "127.0.0.1";
 const UI_TOKEN = process.env.UI_TOKEN || "";
+const MUSE_API_TOKEN = process.env.MUSE_API_TOKEN || "";
+/** SCANNER_DATA_DIR só p/ teste isolado; produção = data-scanner-shadow/. */
+const DATA_DIR = process.env.SCANNER_DATA_DIR || join(root, "data-scanner-shadow");
 
 const bindCheck = validateBind(HOST, UI_TOKEN);
 if (!bindCheck.ok) { console.error(`[ui] ${bindCheck.error}`); process.exit(1); }
+
+let child: ChildProcess | null = null;
+let childMode: string | null = null;
 
 const app = express();
 app.disable("x-powered-by");
@@ -31,6 +38,9 @@ app.use((req, res, next) => {
   next();
 });
 app.use((req, res, next) => {
+  // /api/muse/* autentica com MUSE_API_TOKEN próprio (middleware abaixo),
+  // nunca com UI_TOKEN: token Muse não pode iniciar live.
+  if (req.path.startsWith("/api/muse/")) return next();
   const auth = authorizeUiRequest(
     { method: req.method, path: req.path, headers: req.headers },
     { bindHost: HOST, uiToken: UI_TOKEN }
@@ -39,13 +49,18 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.json({ limit: "16kb" }));
+// API Muse tem token próprio e escopo de freio (ui/muse-api.ts): monta
+// antes da auth da UI p/ o token Muse nunca valer como UI_TOKEN (start live).
+const museApi = createMuseApi({
+  dataDir: DATA_DIR,
+  token: MUSE_API_TOKEN,
+  processInfo: () => ({ running: !!child, mode: childMode }),
+});
+app.use(museApi.middleware);
 app.use(express.static(join(__dirname, "public")));
 
-let child: ChildProcess | null = null;
-let childMode: string | null = null;
-
 app.get("/api/scanner/state", (_req, res) => {
-  const path = join(root, "data-scanner-shadow", "state.json");
+  const path = join(DATA_DIR, "state.json");
   let state: unknown = null;
   if (existsSync(path)) {
     try { state = JSON.parse(readFileSync(path, "utf8")); } catch { state = null; }
@@ -86,6 +101,10 @@ app.post("/api/scanner/start", (req, res) => {
   }
   const env = { ...process.env };
   const args = ["src/scanner-shadow.ts", "--duration-ms", String(durationMs), "--watchlist", "12", "--end-policy", endPolicy, "--base-lot-sol", String(baseLotSol), "--profit-target-sol", String(profitTargetSol)];
+  if (process.env.SCANNER_DATA_DIR) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    args.push("--journal", join(DATA_DIR, `shadow-${stamp}.jsonl`));
+  }
   if (mode === "paper") args.push("--paper");
   else {
     args.push("--live");
@@ -93,8 +112,8 @@ app.post("/api/scanner/start", (req, res) => {
     env.SCANNER_LIVE_CONFIRM = "1";
     env.LIVE_DRY_RUN = mode === "live-dry" ? "true" : "false";
   }
-  const lockPath = join(root, "data-scanner-shadow", "scanner.lock");
-  mkdirSync(join(root, "data-scanner-shadow"), { recursive: true });
+  const lockPath = join(DATA_DIR, "scanner.lock");
+  mkdirSync(DATA_DIR, { recursive: true });
   if (existsSync(lockPath)) {
     const pid = Number(readFileSync(lockPath, "utf8"));
     let alive = false;
@@ -124,10 +143,11 @@ app.post("/api/scanner/start", (req, res) => {
 app.post("/api/scanner/stop", (req, res) => {
   if (!child) { res.json({ ok: true, stopped: false }); return; }
   const closePositions = req.body?.closePositions === true;
-  const dir = join(root, "data-scanner-shadow");
+  const dir = DATA_DIR;
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "stop-request.json"), JSON.stringify({ closePositions }));
   res.json({ ok: true, stopped: true, closePositions });
 });
 
-app.listen(PORT, HOST, () => console.log(`[ui] http://${HOST}:${PORT}`));
+app.listen(PORT, HOST, () =>
+  console.log(`[ui] http://${HOST}:${PORT} apiMuse=${museApi.enabled ? "on" : "off (MUSE_API_TOKEN ausente/fraco)"}`));

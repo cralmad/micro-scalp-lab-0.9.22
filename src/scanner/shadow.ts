@@ -36,6 +36,11 @@ import {
   type Candidate,
   type WatchToken,
 } from "./shadow-core.js";
+import {
+  MUSE_COMMAND_TTL_MS,
+  MUSE_CONTROL_FILE,
+  parseMuseControlQueue,
+} from "./muse-control.js";
 
 export interface ScannerShadowConfig {
   durationMs: number;
@@ -430,8 +435,15 @@ export async function runScannerShadow(
 
   mkdirSync(dirname(cfg.journalPath), { recursive: true });
   const recentEvents: Record<string, unknown>[] = [];
+  let journalSeq = 0;
+  // Freio Muse (API): pausa de entradas + veto por mint. Slots abertos
+  // NÃO são afetados: TP/SL/drenagem seguem normais durante a pausa.
+  let musePausedUntilMs = 0; // 0 = sem pausa; Infinity = até resume
+  const museVetoUntilMs = new Map<string, number>();
+  let museLastCommandSeq = 0;
+  const museBlockWarnAtMs = new Map<string, number>();
   const journal = (event: string, data: Record<string, unknown> = {}) => {
-    const row = { ts: new Date().toISOString(), event, ...data };
+    const row = { ts: new Date().toISOString(), event, ...data, seq: ++journalSeq };
     appendFileSync(cfg.journalPath, JSON.stringify(row) + "\n");
     if (event !== "verdict") {
       recentEvents.push(row);
@@ -453,6 +465,14 @@ export async function runScannerShadow(
         dryRun: process.env.LIVE_DRY_RUN === "true",
         liveConfirm: process.env.SCANNER_LIVE_CONFIRM === "1",
         discoveryPaused: slots.size >= MAX_SLOTS, endPolicy, pastDeadline, profitTargetSol: cfg.profitTargetSol ?? 0, targetReached,
+        muse: {
+          paused: nowMs < musePausedUntilMs,
+          pausedUntilMs: musePausedUntilMs === Infinity ? null : musePausedUntilMs || null,
+          vetoes: [...museVetoUntilMs.entries()]
+            .filter(([, until]) => until > nowMs)
+            .map(([mint, untilMs]) => ({ mint, untilMs })),
+          lastCommandSeq: museLastCommandSeq,
+        },
         slots: [...slots.values()].map((slot) => {
           const price = latestPrice.get(slot.mint) ?? slot.entryPriceUsd;
           return { ...slot, samples: undefined, priceUsd: price,
@@ -496,8 +516,57 @@ export async function runScannerShadow(
     return true;
   }
 
+  // Comandos Muse (ui/muse-api.ts grava muse-control.json). Baseline no
+  // boot: fila de rodada anterior nunca freia esta; comando expirado
+  // (>TTL sem aplicação) é descartado e registrado.
+  const museControlFile = join(dirname(cfg.journalPath), MUSE_CONTROL_FILE);
+  try {
+    if (existsSync(museControlFile))
+      museLastCommandSeq = parseMuseControlQueue(readFileSync(museControlFile, "utf8")).seq;
+  } catch {}
+  function checkMuseControl(): void {
+    let queue;
+    try {
+      if (!existsSync(museControlFile)) return;
+      queue = parseMuseControlQueue(readFileSync(museControlFile, "utf8"));
+    } catch { return; }
+    const nowMs = Date.now();
+    for (const cmd of queue.commands) {
+      if (cmd.seq <= museLastCommandSeq) continue;
+      museLastCommandSeq = cmd.seq;
+      if (nowMs - cmd.issuedAtMs > MUSE_COMMAND_TTL_MS) {
+        journal("muse_command_expirado", { commandSeq: cmd.seq, command: cmd.command });
+        continue;
+      }
+      switch (cmd.command) {
+        case "pause_entries":
+          musePausedUntilMs = cmd.minutes ? nowMs + cmd.minutes * 60_000 : Infinity;
+          break;
+        case "resume_entries":
+          musePausedUntilMs = 0;
+          break;
+        case "veto_mint":
+          if (cmd.mint) museVetoUntilMs.set(cmd.mint, nowMs + (cmd.minutes ?? 30) * 60_000);
+          break;
+        case "unveto_mint":
+          if (cmd.mint) museVetoUntilMs.delete(cmd.mint);
+          break;
+        case "stop_round":
+          stopSell = cmd.closePositions !== false;
+          stopped = true;
+          break;
+      }
+      journal("muse_command", {
+        commandSeq: cmd.seq, command: cmd.command, mint: cmd.mint,
+        minutes: cmd.minutes, closePositions: cmd.closePositions, reason: cmd.reason,
+      });
+      console.log(`[shadow] comando Muse aplicado: ${cmd.command}${cmd.mint ? " " + cmd.mint : ""}`);
+    }
+  }
+
   async function acquire(budget: RateBudget): Promise<boolean> {
     while (!stopped && Date.now() < deadlineMs) {
+      checkMuseControl();
       if (checkStopFile()) return false;
       const r = budget.tryAcquire(Date.now());
       if (r.ok) return true;
@@ -846,6 +915,17 @@ export async function runScannerShadow(
         ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
     if (pastDeadline || targetReached || sellingMints.has(token.mint) || quarantinedMints.has(token.mint)) return; // sem entradas novas / venda em voo
+    checkMuseControl();
+    const museBlock = nowMs < musePausedUntilMs
+      ? "pausa_muse"
+      : (museVetoUntilMs.get(token.mint) ?? 0) > nowMs ? "veto_muse" : null;
+    if (museBlock) {
+      if (nowMs - (museBlockWarnAtMs.get(token.mint) ?? 0) >= 60_000) {
+        museBlockWarnAtMs.set(token.mint, nowMs);
+        journal("entrada_bloqueada_muse", { symbol: token.symbol, mint: token.mint, motivo: museBlock });
+      }
+      return;
+    }
     if (!solPriceKnown() && !cfg.paper) {
       // Preço SOL desconhecido (fetch vivo falhou e env é o default):
       // entrar precificaria lote/entry com 150 fictício. Bloqueia e
@@ -1048,6 +1128,17 @@ export async function runScannerShadow(
     );
     const slPct = slByAmplitude(tpsl.sl, amplitudeSl);
     if (slPct > tpsl.sl) risk.lotSol *= tpsl.sl / slPct;
+    // Freio Muse pode ter chegado durante o gate (fetch de segundos):
+    // rechecar imediatamente antes de comprar, não só no início do sinal.
+    checkMuseControl();
+    if (stopped || Date.now() < musePausedUntilMs ||
+        (museVetoUntilMs.get(token.mint) ?? 0) > Date.now()) {
+      journal("entrada_bloqueada_muse", {
+        symbol: token.symbol, mint: token.mint,
+        motivo: stopped ? "parada" : Date.now() < musePausedUntilMs ? "pausa_muse" : "veto_muse",
+      });
+      return;
+    }
     entriesInFlight++;
     let liveTokensRaw: string | undefined;
     let balBeforeRaw: string | undefined;
@@ -1263,6 +1354,7 @@ export async function runScannerShadow(
   }
 
   const slotTimer = setInterval(() => { try {
+      checkMuseControl();
       checkSlots(Date.now());
       const target = cfg.profitTargetSol ?? 0;
       if (target > 0 && !targetReached && summary.slotPnlMetaSol >= target) {
@@ -1304,6 +1396,7 @@ export async function runScannerShadow(
 
   while (!stopped && !roundDone && (Date.now() < deadlineMs || (endPolicy === "continue" && slots.size > 0))) {
     const nowMs = Date.now();
+    checkMuseControl();
     if (checkStopFile()) break;
     if (!pastDeadline && nowMs >= deadlineMs) {
       pastDeadline = true;

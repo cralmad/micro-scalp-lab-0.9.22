@@ -83,6 +83,14 @@ npm run ui
 - **Logs:** console ao vivo = só a sessão atual; botão **Copiar log da última sessão** lê `data\<sessionId>.log` (stdout capturado) — não mistura sessões anteriores.
 - Smoke: `npm run smoke:db` · `npm run smoke:ui` · `npm run smoke:ui-live-dry` · `npm run smoke:feed`
 
+## API Muse (tempo real + freio)
+
+Leitura ao vivo da rodada (state/eventos/journal/SSE) e comandos de freio
+(pausar entradas, vetar mint, parar rodada) com token próprio
+`MUSE_API_TOKEN`, separado do `UI_TOKEN`: não inicia live nem compra/vende.
+Setup, rotas e segurança (Tailscale, nunca expor na internet):
+[`docs/MUSE-API.md`](docs/MUSE-API.md). Smoke: `npm run smoke:muse-api`.
+
 ## Paper (recomendado primeiro)
 
 ```bash
