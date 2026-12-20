@@ -976,7 +976,9 @@ export async function runScannerShadow(
     {
       const m = verdict.metrics;
       const chgM5 = token.flow.priceChangeM5Pct ?? 0;
-      const semCandleCego = signalProfile === "nascimento" && m.candles === 0 && Math.abs(chgM5) < 8;
+      // BOB copycat tiro8: sem candle entrou e invalidou -4,61% em 20s.
+      // Sem candle só explosão positiva forte (>=15%), não |chg|>=8.
+      const semCandleCego = signalProfile === "nascimento" && m.candles === 0 && chgM5 < 15;
       // Nascimento: trend1 contra só em dip fundo. Demais perfis: dip é a
       // tese (micro-dip), mas trend1 < -4% é queda em curso, não dip —
       // LAMPORT frenético R5 entrou trend1 -6,6% pos0,58 e stopou -7,8%.
