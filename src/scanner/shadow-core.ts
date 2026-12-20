@@ -779,7 +779,9 @@ export function nascimentoProfile(flow: {
   // nascimento nesses dois mints, líquido fortemente negativo). Pool
   // velho cai p/ perfis de verdict (oscilante/frenético/fluxo) com gates
   // próprios. Idade desconhecida não bloqueia (fonte sem o campo).
-  if (poolCreatedAtMs && nowMs - poolCreatedAtMs > 45 * 60_000) return false; // ciclo 0/5: nascimento 18/29 trades, fonte de perda; só pool realmente novo
+  // Revisão 2026-12-20: idade desconhecida = nascimento eterno p/ token
+  // velho wash sem pairCreatedAt. Fail-closed: exige idade conhecida.
+  if (!poolCreatedAtMs || nowMs - poolCreatedAtMs > 45 * 60_000) return false;
   const vol = flow.volumeM5Usd ?? 0;
   const buys = flow.buysM5 ?? 0, sells = flow.sellsM5 ?? 0;
   const txns = buys + sells;
@@ -794,10 +796,8 @@ export function nascimentoProfile(flow: {
  * (0,000767); SPL clássico: 0,002039.
  */
 export function rentEstSolForMint(mint: string, program?: string | null): number {
-  return mint.endsWith("pump") ||
-    program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
-    ? 0.000767
-    : 0.002039;
+  if (program) return program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" ? 0.000767 : 0.002039;
+  return mint.endsWith("pump") ? 0.000767 : 0.002039;
 }
 
 /** Fee estimada da tx de close da ATA. */
@@ -844,8 +844,34 @@ export function ataClosePnlAdjustmentSol(opts: {
   rentRecoveredSol: number;
   rentEstSol: number;
   dryRun: boolean;
+  /** ATA criada neste ciclo; se existia antes, rent recuperado é antigo
+   * e NÃO é lucro da rodada (revisão 2026-12-20: meta falsa). */
+  ataCreatedInCycle?: boolean;
 }): number {
-  return opts.dryRun
-    ? opts.rentRecoveredSol - opts.rentEstSol - ATA_CLOSE_FEE_SOL
-    : opts.rentRecoveredSol - ATA_CLOSE_FEE_SOL;
+  if (opts.dryRun)
+    return Math.min(opts.rentRecoveredSol, opts.rentEstSol) - opts.rentEstSol - ATA_CLOSE_FEE_SOL;
+  if (opts.ataCreatedInCycle === false) return -ATA_CLOSE_FEE_SOL;
+  return Math.min(opts.rentRecoveredSol, opts.rentEstSol) - ATA_CLOSE_FEE_SOL;
+}
+
+/** Precedência de perfil: fluxo por métricas manda sobre verdict pass
+ * (revisão 2026-12-20: fluxo+oscilante virava oscilante e filtro
+ * fluxo-only o matava; replay mediu fluxo pelas métricas). */
+export function resolveSignalProfile(opts: {
+  verdictPass: boolean; verdictProfile: string;
+  altProfile: string | null; nascimento: boolean;
+}): string | null {
+  if (opts.altProfile === "fluxo") return "fluxo";
+  if (opts.verdictPass) return opts.verdictProfile;
+  if (opts.altProfile) return opts.altProfile;
+  if (opts.nascimento && opts.verdictProfile !== "frenetico") return "nascimento";
+  return null;
+}
+
+/** Régua do replay fluxo-only: TP2/SL3/timeout300s, sem decay/extensão. */
+export function fluxoExitReason(ageSec: number, pnlPct: number): string | null {
+  if (pnlPct >= 2) return "take_profit";
+  if (pnlPct <= -3) return "stop_loss";
+  if (ageSec >= 300) return "timeout_300s";
+  return null;
 }

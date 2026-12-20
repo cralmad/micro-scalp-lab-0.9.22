@@ -110,6 +110,7 @@ const summary = await runScannerShadow({
   baseLotSol: Math.min(5, Math.max(0.01, num("SCAN_BASE_LOT_SOL", 0.10, arg("--base-lot-sol")))),
   endPolicy: (["sell-all", "hold", "continue"].includes(arg("--end-policy") ?? "")
     ? arg("--end-policy") : "sell-all") as "sell-all" | "hold" | "continue",
+  allowedProfiles: (arg("--profiles") ?? process.env.SCAN_PROFILES ?? "fluxo").split(",").map((x) => x.trim()).filter(Boolean),
   paper: process.argv.includes("--paper") || process.argv.includes("--live"),
   live: process.argv.includes("--live"),
   journalPath:

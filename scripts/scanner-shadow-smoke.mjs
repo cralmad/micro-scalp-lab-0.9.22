@@ -20,6 +20,8 @@ import {
   fixedCostWithAtaCloseSol,
   shouldCloseAtaAfterSell,
   ataClosePnlAdjustmentSol,
+  resolveSignalProfile,
+  fluxoExitReason,
 } from "../src/scanner/shadow-core.ts";
 
 const now = 1_700_000_000_000;
@@ -276,7 +278,8 @@ assert.ok(cheapScore({ liquidityUsd: 11_700, volumeM5Usd: 132_000, buysM5: 1302,
 assert.equal(alternativeProfile({ ...baseMetrics, buyPressureM5: null }), null);
 assert.equal(alternativeProfile({ ...baseMetrics, trend15Pct: null }), null);
 
-assert.ok(nascimentoProfile({ volumeM5Usd: 52_000, buysM5: 1083, sellsM5: 742, priceChangeM5Pct: -19 }, 16_600));
+assert.ok(nascimentoProfile({ volumeM5Usd: 52_000, buysM5: 1083, sellsM5: 742, priceChangeM5Pct: -19 }, 16_600, Date.now() - 60_000));
+assert.ok(!nascimentoProfile({ volumeM5Usd: 52_000, buysM5: 1083, sellsM5: 742, priceChangeM5Pct: -19 }, 16_600, null), "idade desconhecida fail-closed");
 assert.ok(!nascimentoProfile({ volumeM5Usd: 2_000, buysM5: 20, sellsM5: 10, priceChangeM5Pct: 5 }, 16_600));
 
 // Close de ATA (replay 2026-12-20): rent recuperável, não afundado.
@@ -298,3 +301,15 @@ assert.equal(shouldCloseAtaAfterSell({ sellOk: false }), false);
 assert.ok(Math.abs(ataClosePnlAdjustmentSol({ rentRecoveredSol: 0.000767, rentEstSol: 0.000767, dryRun: false }) - 0.000757) < 1e-9);
 assert.ok(Math.abs(ataClosePnlAdjustmentSol({ rentRecoveredSol: 0.000767, rentEstSol: 0.000767, dryRun: true }) + 0.00001) < 1e-9);
 console.log("ata-close regressao ok");
+
+// Revisão 2026-12-20: precedência fluxo, régua replay, meta sem rent antigo.
+assert.equal(resolveSignalProfile({ verdictPass: true, verdictProfile: "oscilante", altProfile: "fluxo", nascimento: false }), "fluxo");
+assert.equal(resolveSignalProfile({ verdictPass: false, verdictProfile: "frenetico", altProfile: null, nascimento: true }), null);
+assert.equal(fluxoExitReason(60, 2), "take_profit");
+assert.equal(fluxoExitReason(60, -3), "stop_loss");
+assert.equal(fluxoExitReason(300, 0.5), "timeout_300s");
+assert.equal(fluxoExitReason(299, 0.5), null);
+assert.ok(Math.abs(ataClosePnlAdjustmentSol({ rentRecoveredSol: 0.004078, rentEstSol: 0.002039, dryRun: false, ataCreatedInCycle: true }) - 0.002029) < 1e-9, "cap rent do ciclo");
+assert.ok(Math.abs(ataClosePnlAdjustmentSol({ rentRecoveredSol: 0.002039, rentEstSol: 0.002039, dryRun: false, ataCreatedInCycle: false }) + 0.00001) < 1e-9, "rent antigo fora da meta");
+assert.equal(rentEstSolForMint("xypump", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"), 0.002039, "programa manda sobre sufixo");
+console.log("revisao fluxo-only regressao ok");

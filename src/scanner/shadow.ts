@@ -31,6 +31,8 @@ import {
   fixedCostWithAtaCloseSol,
   shouldCloseAtaAfterSell,
   ataClosePnlAdjustmentSol,
+  resolveSignalProfile,
+  fluxoExitReason,
   fastWindow,
   lastSwapFromGecko,
   lastSwapGate,
@@ -67,6 +69,8 @@ export interface ScannerShadowConfig {
   /** Fim da rodada: vender tudo | hold (não vende) | continuar até saída automática. */
   endPolicy?: "sell-all" | "hold" | "continue";
   baseLotSol?: number;
+  /** Perfis negociáveis; default fluxo-only (replay 2026-12-20 matou os demais). */
+  allowedProfiles?: string[];
   /** Alvo de lucro líquido da rodada (SOL); 0/ausente = desligado. */
   profitTargetSol?: number;
   opportunity: OpportunityConfig;
@@ -172,6 +176,8 @@ async function refreshSolPrice(): Promise<boolean> {
 interface PendingForward {
   symbol: string;
   mint: string;
+  pool: string;
+  profile: string;
   entryPriceUsd: number;
   atMs: number;
   done: Set<number>;
@@ -308,6 +314,8 @@ export async function runScannerShadow(
       // antes do SL cheio (ciclo 0/5: entry_invalidated mediano -6%
       // decisão; Adriano corta perda ~-2% olhando o tick). Fluxo/
       // capitulação têm tese de grind/repique e ficam fora.
+      else if (slot.profile === "fluxo" && priceAgeMs <= 30_000)
+        reason = fluxoExitReason(ageMin * 60, pnlPct);
       else if (ageMin * 60 >= 30 && ageMin <= 2 && priceAgeMs <= 30_000 && pnlPct <= -1.5 &&
         (slot.profile === "nascimento" || slot.profile === "frenetico" || slot.profile === "oscilante"))
         reason = "sem_tracao_saida_rapida";
@@ -342,7 +350,7 @@ export async function runScannerShadow(
       const fastReentry = slot.risk.factors.includes("janela_rapida_amplitude_volume_vivo")
         || slot.profile === "nascimento";
       if (reason === "take_profit") tpCountByMint.set(slot.mint, (tpCountByMint.get(slot.mint) ?? 0) + 1);
-      if (token) token.cooldownUntilMs = nowMs + (reason === "take_profit" && (slot.risk.tier === "baixo" || slot.risk.tier === "medio" || fastReentry) ? 60_000 : slot.risk.reentryCooldownMin * 60_000);
+      if (token) token.cooldownUntilMs = nowMs + (slot.profile === "fluxo" ? 600_000 : reason === "take_profit" && (slot.risk.tier === "baixo" || slot.risk.tier === "medio" || fastReentry) ? 60_000 : slot.risk.reentryCooldownMin * 60_000);
       journal("slot_released", {
         symbol: slot.symbol, mint: slot.mint, pool: slot.pool, profile: slot.profile,
         reason, pnlPct: Math.round(pnlPct * 100) / 100, pnlSimSol: pnlSol, paper: !!cfg.paper, extendedMin: slot.extendedMin,
@@ -413,7 +421,7 @@ export async function runScannerShadow(
                   symbol: slot.symbol, mint: slot.mint,
                   dryRun: !!sell.dryRun,
                   rentEstSol: slot.rentEstSol ?? rentEstSolForMint(slot.mint),
-                  pnlRealSol,
+                  pnlRealSol, ataCreatedInCycle: slot.ataExistedBefore === false,
                 });
                 summary.slotPnlSimSol += adj;
                 summary.slotPnlMetaSol += adj;
@@ -469,6 +477,7 @@ export async function runScannerShadow(
   const museVetoUntilMs = new Map<string, number>();
   let museLastCommandSeq = 0;
   const museBlockWarnAtMs = new Map<string, number>();
+  const profileBlockWarnAtMs = new Map<string, number>();
   const journal = (event: string, data: Record<string, unknown> = {}) => {
     const row = { ts: new Date().toISOString(), event, ...data, seq: ++journalSeq };
     appendFileSync(cfg.journalPath, JSON.stringify(row) + "\n");
@@ -489,6 +498,7 @@ export async function runScannerShadow(
   const closeAtaAfterSell = async (opts: {
     symbol: string; mint: string; dryRun: boolean;
     rentEstSol: number; pnlRealSol: number | null;
+    ataCreatedInCycle?: boolean;
   }): Promise<number> => {
     if (opts.dryRun) {
       const rentRecoveredSol = opts.rentEstSol;
@@ -499,7 +509,7 @@ export async function runScannerShadow(
         symbol: opts.symbol, mint: opts.mint, dryRun: true, simulated: true,
         rentRecoveredSol, pnlAdjustmentSol,
         pnlRealSolComClose: opts.pnlRealSol != null
-          ? opts.pnlRealSol + rentRecoveredSol : null,
+          ? opts.pnlRealSol + pnlAdjustmentSol : null,
       });
       return pnlAdjustmentSol;
     }
@@ -510,6 +520,7 @@ export async function runScannerShadow(
           const pnlAdjustmentSol = ataClosePnlAdjustmentSol({
             rentRecoveredSol: res.rentRecoveredSol,
             rentEstSol: opts.rentEstSol, dryRun: false,
+            ataCreatedInCycle: opts.ataCreatedInCycle,
           });
           journal("ata_close", {
             symbol: opts.symbol, mint: opts.mint, dryRun: false, attempt,
@@ -524,7 +535,8 @@ export async function runScannerShadow(
         journal(res.skipped ? "ata_close_skipped" : "ata_close_failed", {
           symbol: opts.symbol, mint: opts.mint, attempt, detail: res.detail,
         });
-        if (res.skipped) return 0; // saldo restante/sem ATA: não força
+        // skipped pode ser transitório (lag RPC/saldo pós-venda): retry
+        // nas tentativas restantes; só desiste no fim (revisão 2026-12-20).
       } catch (err) {
         journal("ata_close_failed", {
           symbol: opts.symbol, mint: opts.mint, attempt, error: String(err),
@@ -806,6 +818,8 @@ export async function runScannerShadow(
       token.verdict = null;
       token.nextCandleAtMs = nowMs;
       token.peakLiquidityUsd = c.liquidityUsd;
+      token.peakCheapScore = c.cheapScore;
+      token.everHot = false;
     }
     if (token.liquiditySource !== c.source) {
       // Liquidez Dex ≠ reserve Gecko: trocar de fonte reseta o pico,
@@ -822,7 +836,7 @@ export async function runScannerShadow(
     token.liquidityUsd = c.liquidityUsd;
     token.flow = c.flow;
     token.cheapScore = c.cheapScore;
-    token.peakCheapScore = Math.max(token.peakCheapScore ?? 0, c.cheapScore);
+    token.peakCheapScore = Math.max(c.cheapScore, (token.peakCheapScore ?? 0) * 0.98);
     token.lastSeenAtMs = nowMs;
     token.peakLiquidityUsd = Math.max(token.peakLiquidityUsd, c.liquidityUsd);
   }
@@ -990,7 +1004,8 @@ export async function runScannerShadow(
         const returnPct = (price / f.entryPriceUsd - 1) * 100;
         summary.forwards.push({ symbol: f.symbol, horizonSec: horizon, returnPct });
         journal("signal_forward", {
-          symbol: f.symbol, mint: f.mint, horizonSec: horizon,
+          symbol: f.symbol, mint: f.mint, pool: f.pool, profile: f.profile,
+          horizonSec: horizon, elapsedSec: Math.round((nowMs - f.atMs) / 1000),
           entryPriceUsd: f.entryPriceUsd, priceUsd: price,
           returnPct: Math.round(returnPct * 100) / 100,
         });
@@ -1004,11 +1019,20 @@ export async function runScannerShadow(
     // Nascimento não resgata frenético reprovado (tiro1 ciclo2: FuckDario
     // verdict frenetico fail pos0,84 caía p/ nascimento e bloqueava no
     // topo — restrição de nascimento vazando p/ token frenético vivo).
-    const alt = verdict.pass ? null
-      : alternativeProfile(verdict.metrics)
-        ?? (verdict.profile !== "frenetico" &&
-            nascimentoProfile(token.flow, token.liquidityUsd, token.poolCreatedAtMs, nowMs) ? "nascimento" : null);
-    if (!verdict.pass && !alt) return;
+    const alt = alternativeProfile(verdict.metrics);
+    const resolvedProfile = resolveSignalProfile({
+      verdictPass: verdict.pass, verdictProfile: verdict.profile, altProfile: alt,
+      nascimento: nascimentoProfile(token.flow, token.liquidityUsd, token.poolCreatedAtMs, nowMs),
+    });
+    if (!resolvedProfile) return;
+    const allowedProfiles = cfg.allowedProfiles ?? ["fluxo"];
+    if (!allowedProfiles.includes(resolvedProfile)) {
+      if (nowMs - (profileBlockWarnAtMs.get(token.mint) ?? 0) >= 60_000) {
+        profileBlockWarnAtMs.set(token.mint, nowMs);
+        journal("entrada_bloqueada_perfil", { symbol: token.symbol, mint: token.mint, profile: resolvedProfile, allowedProfiles });
+      }
+      return;
+    }
     if (pastDeadline || targetReached || sellingMints.has(token.mint) || quarantinedMints.has(token.mint)) return; // sem entradas novas / venda em voo
     checkMuseControl();
     const museBlock = nowMs < musePausedUntilMs
@@ -1037,7 +1061,7 @@ export async function runScannerShadow(
       token.cooldownUntilMs = nowMs + SIGNAL_COOLDOWN_MS;
       return;
     }
-    const signalProfile = alt ?? verdict.profile;
+    const signalProfile = resolvedProfile;
     if (nowMs < token.cooldownUntilMs) return; // antes dos bloqueios: sem spam de journal a cada dexPoll
     // Direção no nascimento (ciclo R2 2026-12-20: 5/5 entradas nascimento,
     // trend1 negativa em todas com candle; perdas entraram com posRange
@@ -1053,7 +1077,7 @@ export async function runScannerShadow(
       const chgM5 = token.flow.priceChangeM5Pct ?? 0;
       // BOB copycat tiro8: sem candle entrou e invalidou -4,61% em 20s.
       // Sem candle só explosão positiva forte (>=15%), não |chg|>=8.
-      const semCandleCego = signalProfile === "nascimento" && m.candles === 0 && chgM5 < 15;
+      const semCandleCego = signalProfile === "nascimento" && m.candles < 8 && chgM5 < 15;
       // Nascimento sintético (amplitude 0): wins poolAge 1-5min,
       // losses 6-9min (KIN3TIQ 6min -25% quote tiro9; BOB 9min).
       const nascimentoVelho = signalProfile === "nascimento" && m.amplitudePct === 0 &&
@@ -1223,7 +1247,7 @@ export async function runScannerShadow(
       profile: signalProfile, swapTxHash: swap.txHash,
     });
     forwards.push({
-      symbol: token.symbol, mint: token.mint,
+      symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       entryPriceUsd: swap.priceUsd, atMs: Date.now(), done: new Set(),
     });
     const auth = await mintAuthorities(token.mint);
@@ -1301,9 +1325,11 @@ export async function runScannerShadow(
     // oscilação grande paga alvo maior sem esperar TP largo fixo).
     // Todos perfis: Akame oscilante extremo tiro12 TP2% alvo
     // 0,00016 << rent, bloqueado economia.
-    const tpProfilePct = Math.min(4.5, Math.max(tpsl.tp, amplitudeSl * 0.22));
-    const slPct = slByAmplitude(tpsl.sl, amplitudeSl);
-    if (slPct > tpsl.sl) risk.lotSol *= tpsl.sl / slPct;
+    const isFluxo = signalProfile === "fluxo";
+    const tpProfilePct = isFluxo ? 2 : Math.min(4.5, Math.max(tpsl.tp, amplitudeSl * 0.22));
+    const slPct = isFluxo ? 3 : slByAmplitude(tpsl.sl, amplitudeSl);
+    if (!isFluxo && slPct > tpsl.sl) risk.lotSol *= tpsl.sl / slPct;
+    if (isFluxo) { risk.lotSol = cfg.baseLotSol ?? 0.10; risk.maxExposureMin = 5; }
     // Freio Muse pode ter chegado durante o gate (fetch de segundos):
     // rechecar imediatamente antes de comprar, não só no início do sinal.
     checkMuseControl();
@@ -1337,14 +1363,14 @@ export async function runScannerShadow(
     // (replay 2026-12-20). Reentrada recria ATA e paga rent de novo,
     // recuperado no close seguinte — custo por ciclo, não grátis.
     const fixedCostSol = fixedCostWithAtaCloseSol(rentEstSol);
-    const tpRiskMultPre = risk.tier === "extremo" ? 0.6 : risk.tier === "alto" ? 0.6 : 1;
+    const tpRiskMultPre = isFluxo ? 1 : risk.tier === "extremo" ? 0.6 : risk.tier === "alto" ? 0.6 : 1;
     const targetGrossSol = risk.lotSol * (tpProfilePct * tpRiskMultPre) / 100;
     // Lote mínimo econômico: se falta pouco (<=25% do lote do tier e
     // <= lote base), sobe o lote até o alvo cobrir o fixo em vez de
     // descartar a oportunidade (R8: POOP alto lote 0,025 alvo 0,00075
     // vs fixo 0,000807 — barrado por 7%). Extremo longe do mínimo
     // continua bloqueado: risco não sobe 4x por economia.
-    if (targetGrossSol < fixedCostSol) {
+    if (!isFluxo && targetGrossSol < fixedCostSol) {
       const neededLotSol = fixedCostSol / ((tpProfilePct * tpRiskMultPre) / 100);
       // Extremo não sobe 3x por economia (PEPEMAS top47/dev10 lote
       // 0,056 sem_tracao -0,00296 auditado tiro13): teto 1,5x no extremo.
@@ -1501,12 +1527,13 @@ export async function runScannerShadow(
     // senão TP vira prejuízo (GEN 2026-12-19: +2,22% preço = -0,000254 SOL).
     // Overhead líquido da recuperação esperada do rent no close da
     // ATA: rent volta após venda total, não é drag do TP.
+    const rentInCycle = ataExistedBefore === false && (!balBeforeRaw || balBeforeRaw === "0");
     const buyOverheadSol = Math.max(0,
-      (buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : risk.lotSol * 0.016) - rentEstSol);
+      (buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : risk.lotSol * 0.016) - (rentInCycle ? rentEstSol : 0));
     const sellCostPct = 0.8 + Math.min(3, (risk.lotSol * solPriceUsd() / Math.max(1, token.liquidityUsd)) * 100);
     const dragPct = (buyOverheadSol / risk.lotSol) * 100 + sellCostPct;
-    const tpRiskMult = risk.tier === "extremo" ? 0.6 : risk.tier === "alto" ? 0.6 : 1;
-    const tpPctNet = tpProfilePct * tpRiskMult + dragPct;
+    const tpRiskMult = isFluxo ? 1 : risk.tier === "extremo" ? 0.6 : risk.tier === "alto" ? 0.6 : 1;
+    const tpPctNet = isFluxo ? 2 : tpProfilePct * tpRiskMult + dragPct;
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       entryPriceUsd, entryLiquidityUsd: token.liquidityUsd, entryLiquiditySource: token.liquiditySource,
@@ -1530,7 +1557,7 @@ export async function runScannerShadow(
     journal("would_enter", {
       symbol: token.symbol, mint: token.mint, pool: token.pool,
       profile: signalProfile, score: verdict.score,
-      stopLossPct: verdict.stopLossPct, takeProfitPct: verdict.takeProfitPct,
+      stopLossPct: slPct, takeProfitPct: tpPctNet, lotSol: risk.lotSol, riskTier: risk.tier,
       decisionPriceUsd: token.priceUsd, swapPriceUsd: swap.priceUsd,
       divergencePct: gate.divergencePct, swapAgeMs: gate.ageMs,
       swapTxHash: swap.txHash, swapTsMs: swap.tsMs, swapKind: swap.kind,
@@ -1633,6 +1660,9 @@ export async function runScannerShadow(
     geckoBudgetPerMin: cfg.geckoBudgetPerMin,
     dexBudgetPerMin: cfg.dexBudgetPerMin,
     opportunity: cfg.opportunity,
+    allowedProfiles: cfg.allowedProfiles ?? ["fluxo"],
+    baseLotSol: cfg.baseLotSol ?? 0.10,
+    mode: cfg.live ? "live" : cfg.paper ? "paper" : "shadow",
   });
   console.log(
     `[shadow] início duração=${Math.round(cfg.durationMs / 1000)}s ` +
