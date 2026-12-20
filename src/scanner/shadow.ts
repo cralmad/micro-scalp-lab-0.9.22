@@ -742,6 +742,21 @@ export async function runScannerShadow(
       // base errado p/ o reservatório.
       for (const c of cands) if (mints.has(c.mint)) mergeCandidate(c, nowMs);
     }
+    // Nascimento sem candle não pode ficar cego esperando o Gecko:
+    // gate só era chamado após fetch de OHLCV, e 429/sem candle
+    // matava a janela de segundos (pendência "sem candle"). Flow Dex
+    // basta p/ nascimento; verdict sintético sem candles, gate/veto/
+    // risk avaliam como sempre.
+    for (const token of watch.values()) {
+      if (slots.has(token.mint)) continue;
+      if (!nascimentoProfile(token.flow, token.liquidityUsd)) continue;
+      const stale = !token.verdict || nowMs - token.lastCandleFetchAtMs > 90_000;
+      if (!stale) continue;
+      token.verdict = evaluateOpportunity(token.candles, token.flow, cfg.opportunity);
+      if (token.state !== "COOLDOWN") token.state = "HOT";
+      token.everHot = true;
+      await gateAndSignal(token, nowMs);
+    }
     for (const f of forwards) {
       const price = latestPrice.get(f.mint);
       if (!price) continue;
@@ -775,7 +790,9 @@ export async function runScannerShadow(
       return;
     }
     const signalProfile = alt ?? verdict.profile;
-    if (token.lastGateCandleTs === verdict.candleTs) return;
+    // candleTs=0 = verdict sintético sem candles (nascimento): não
+    // bloquear pelo cache de candle, o throttle é o lastGateAtMs.
+    if (verdict.candleTs > 0 && token.lastGateCandleTs === verdict.candleTs) return;
     if (nowMs - token.lastGateAtMs < GATE_MIN_INTERVAL_MS) return;
     if (nowMs < token.cooldownUntilMs) return;
     token.lastGateCandleTs = verdict.candleTs;
@@ -838,10 +855,21 @@ export async function runScannerShadow(
         });
       } else swap = null;
     }
+    // Janela rápida: preço de decisão (poll Dex) fica >2% atrás do
+    // swap real em segundos por construção — divergência de 2%
+    // rejeitaria a janela inteira. Entrada usa preço do swap/fill;
+    // teto de 6% ainda barra feed quebrado/pool errado.
+    const janelaGate = fastWindow({
+      profile: signalProfile,
+      amplitudePct: verdict.metrics.amplitudePct,
+      volAccel3m: verdict.metrics.volAccel3m,
+      priceChangeM5Pct: token.flow.priceChangeM5Pct,
+    });
     const gate = lastSwapGate({
       decisionPriceUsd: token.priceUsd,
       swap,
       nowMs: Date.now(),
+      maxDivergencePct: janelaGate ? 6 : undefined,
     });
     if (!gate.pass || !swap) {
       summary.gateRejects[gate.reason] =
