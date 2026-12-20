@@ -301,7 +301,7 @@ export async function runScannerShadow(
       // antes do SL cheio (ciclo 0/5: entry_invalidated mediano -6%
       // decisão; Adriano corta perda ~-2% olhando o tick). Fluxo/
       // capitulação têm tese de grind/repique e ficam fora.
-      else if (ageMin * 60 >= 40 && ageMin <= 2 && priceAgeMs <= 30_000 && pnlPct <= -2 &&
+      else if (ageMin * 60 >= 30 && ageMin <= 2 && priceAgeMs <= 30_000 && pnlPct <= -1.5 &&
         (slot.profile === "nascimento" || slot.profile === "frenetico" || slot.profile === "oscilante"))
         reason = "sem_tracao_saida_rapida";
       else if (ageMin * 60 >= 20 && priceAgeMs <= 30_000 && pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
@@ -921,9 +921,13 @@ export async function runScannerShadow(
   async function gateAndSignal(token: WatchToken, nowMs: number): Promise<void> {
     const verdict = token.verdict;
     if (!verdict) return;
+    // Nascimento não resgata frenético reprovado (tiro1 ciclo2: FuckDario
+    // verdict frenetico fail pos0,84 caía p/ nascimento e bloqueava no
+    // topo — restrição de nascimento vazando p/ token frenético vivo).
     const alt = verdict.pass ? null
       : alternativeProfile(verdict.metrics)
-        ?? (nascimentoProfile(token.flow, token.liquidityUsd, token.poolCreatedAtMs, nowMs) ? "nascimento" : null);
+        ?? (verdict.profile !== "frenetico" &&
+            nascimentoProfile(token.flow, token.liquidityUsd, token.poolCreatedAtMs, nowMs) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
     if (pastDeadline || targetReached || sellingMints.has(token.mint) || quarantinedMints.has(token.mint)) return; // sem entradas novas / venda em voo
     checkMuseControl();
@@ -1087,7 +1091,11 @@ export async function runScannerShadow(
       // Fallback quote não ganha divergência larga: quote inflado vs
       // feed foi a entrada OPCAT −5,5% em 22s (2026-12-19). Só swap
       // real prova que o feed ficou para trás.
-      maxDivergencePct: janelaGate && swap?.txHash !== "jupiter_quote_fallback" ? 6 : undefined,
+      maxDivergencePct: janelaGate && swap?.txHash !== "jupiter_quote_fallback" ? 4 : undefined,
+      // Frenético/nascimento: swap de 32s já é passado (tiro1: entrada
+      // swapAge 32,8s divergência 3,3%, fill +4,5% sobre gate, -3,17%
+      // em 54s). Janela viva exige swap fresco.
+      maxAgeMs: signalProfile === "frenetico" || signalProfile === "nascimento" ? 30_000 : undefined,
     });
     if (!gate.pass || !swap) {
       summary.gateRejects[gate.reason] =
@@ -1186,6 +1194,11 @@ export async function runScannerShadow(
       signalProfile === "nascimento" && verdict.metrics.amplitudePct === 0
         ? Math.abs(token.flow.priceChangeM5Pct ?? 0) / 2 : 0
     );
+    // TP escala com amplitude no frenético/nascimento (tiro1: ampl
+    // 16-19% com TP2% x tier extremo 0,45 = alvo 0,00018 << rent;
+    // oscilação grande paga alvo maior sem esperar TP largo fixo).
+    const tpProfilePct = signalProfile === "frenetico" || signalProfile === "nascimento"
+      ? Math.min(4.5, Math.max(tpsl.tp, amplitudeSl * 0.22)) : tpsl.tp;
     const slPct = slByAmplitude(tpsl.sl, amplitudeSl);
     if (slPct > tpsl.sl) risk.lotSol *= tpsl.sl / slPct;
     // Freio Muse pode ter chegado durante o gate (fetch de segundos):
@@ -1219,15 +1232,15 @@ export async function runScannerShadow(
       auth.program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" ? 0.000767 : 0.002039;
     const fixedCostSol = rentEstSol + 0.00004;
     const tpRiskMultPre = risk.tier === "extremo" ? 0.45 : risk.tier === "alto" ? 0.6 : 1;
-    const targetGrossSol = risk.lotSol * (tpsl.tp * tpRiskMultPre) / 100;
+    const targetGrossSol = risk.lotSol * (tpProfilePct * tpRiskMultPre) / 100;
     // Lote mínimo econômico: se falta pouco (<=25% do lote do tier e
     // <= lote base), sobe o lote até o alvo cobrir o fixo em vez de
     // descartar a oportunidade (R8: POOP alto lote 0,025 alvo 0,00075
     // vs fixo 0,000807 — barrado por 7%). Extremo longe do mínimo
     // continua bloqueado: risco não sobe 4x por economia.
     if (targetGrossSol < fixedCostSol) {
-      const neededLotSol = fixedCostSol / ((tpsl.tp * tpRiskMultPre) / 100);
-      if (neededLotSol <= risk.lotSol * 1.25 && neededLotSol <= (cfg.baseLotSol ?? 0.05)) {
+      const neededLotSol = fixedCostSol / ((tpProfilePct * tpRiskMultPre) / 100);
+      if (neededLotSol <= risk.lotSol * 3 && neededLotSol <= (cfg.baseLotSol ?? 0.05)) {
         journal("entrada_lote_economico", {
           symbol: token.symbol, mint: token.mint, profile: signalProfile,
           riskTier: risk.tier, lotFromSol: risk.lotSol, lotToSol: neededLotSol,
@@ -1236,10 +1249,10 @@ export async function runScannerShadow(
         risk.lotSol = neededLotSol;
       }
     }
-    if (risk.lotSol * (tpsl.tp * tpRiskMultPre) / 100 < fixedCostSol) {
+    if (risk.lotSol * (tpProfilePct * tpRiskMultPre) / 100 < fixedCostSol) {
       journal("entrada_bloqueada_economia", {
         symbol: token.symbol, mint: token.mint, profile: signalProfile,
-        riskTier: risk.tier, lotSol: risk.lotSol, tpProfilePct: tpsl.tp,
+        riskTier: risk.tier, lotSol: risk.lotSol, tpProfilePct,
         targetGrossSol, fixedCostSol,
       });
       token.cooldownUntilMs = Date.now() + 60_000;
@@ -1371,7 +1384,7 @@ export async function runScannerShadow(
     const sellCostPct = 0.8 + Math.min(3, (risk.lotSol * solPriceUsd() / Math.max(1, token.liquidityUsd)) * 100);
     const dragPct = (buyOverheadSol / risk.lotSol) * 100 + sellCostPct;
     const tpRiskMult = risk.tier === "extremo" ? 0.45 : risk.tier === "alto" ? 0.6 : 1;
-    const tpPctNet = tpsl.tp * tpRiskMult + dragPct;
+    const tpPctNet = tpProfilePct * tpRiskMult + dragPct;
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
       entryPriceUsd, entryLiquidityUsd: token.liquidityUsd, entryLiquiditySource: token.liquiditySource,
@@ -1387,7 +1400,7 @@ export async function runScannerShadow(
       entryPriceUsd, gatePriceUsd: swap.priceUsd,
       slPct, slProfilePct: tpsl.sl, amplitudePct: verdict.metrics.amplitudePct,
       amplitude3Pct: verdict.metrics.amplitude3Pct, amplitudeSlPct: amplitudeSl,
-      tpPct: tpPctNet, tpProfilePct: tpsl.tp, dragPct,
+      tpPct: tpPctNet, tpProfilePct, dragPct,
       poolAgeMin: token.poolCreatedAtMs ? Math.round((Date.now() - token.poolCreatedAtMs) / 60_000) : null,
       mintProgram: auth.program ?? null, rentEstSol,
       slotsUsed: slots.size,
