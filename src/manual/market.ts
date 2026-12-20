@@ -435,6 +435,8 @@ export interface ExecutableQuote {
   /** Mínimo garantido (otherAmountThreshold) — base do líquido estimado. */
   otherAmountThreshold: string;
   priceImpactPct: number;
+  /** slippageBps pedido neste quote. */
+  slippageBps?: number;
   routeLabel: string;
   /** Pools da rota Jupiter; liquidez enriquecida pelo runtime quando conhecida. */
   routePools?: Array<{

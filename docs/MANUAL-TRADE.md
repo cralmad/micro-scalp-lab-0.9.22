@@ -17,7 +17,17 @@ de coleta/aprendizado — não promete edge.
    - Valor da primeira compra (SOL) — obrigatório.
    - % de lucro mínimo — obrigatório. Vende tudo quando o líquido estimado
      da venda (quote executável − taxas + rent do close de ATA quando pago
-     neste ciclo) ≥ custo total real acumulado × (1 + %/100).
+     neste ciclo) ≥ custo total real acumulado × (1 + %/100). O lucro é
+     garantido **no fill**, não só na decisão: a venda carrega um piso de
+     execução (minOut) ancorado no alvo, o executor requota imediatamente
+     antes de enviar com slippage apertado para o threshold cair no piso,
+     e quote fresco abaixo do piso **não envia** — posição mantida, evento
+     `venda_lucro_abaixo_do_piso`, slot mostra "aguardando piso" e reavalia
+     no próximo ciclo (caso InkLaunch live 2026-12-20: decisão +7,05%,
+     fill abaixo do custo). Tx que degrada reverte e requota enquanto o
+     quote fresco pagar o alvo. Stop-loss, drenagem e **Vender agora**
+     não têm piso — sair é prioridade. O TP do automático usa o mesmo
+     piso (slot restaurado se o quote degradar abaixo do alvo).
    - % de recuo p/ primeira compra — opcional; vazio/0 = imediata. Recuo é
      a queda desde o **maior preço observado após o start**.
    - Valor/quantidade/range de recompra automática — opcionais; sem valor,

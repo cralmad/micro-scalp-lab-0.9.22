@@ -30,6 +30,8 @@ export interface JupiterQuoteFull {
   outputMint?: string;
   /** Percentual (2 = 2%), convertido da fração Jupiter. */
   priceImpactPct: number;
+  /** slippageBps pedido neste quote (piso de lucro aperta o genérico). */
+  slippageBps?: number;
   routeLabel: string;
   /** Pools da rota (ammKey/label/mints); liquidez é enriquecida pelo caller. */
   routePools: Array<{
@@ -79,10 +81,15 @@ export async function fetchJupiterQuoteFull(opts: {
   notionalUsd: number;
   solPriceUsd?: number;
   tokenAmountRaw?: bigint | string;
+  /** Override do slippage genérico (venda com piso de lucro mínimo). */
+  slippageBps?: number;
 }): Promise<JupiterQuoteFull> {
   const solPrice = opts.solPriceUsd ?? 150;
+  const slippageBps = opts.slippageBps != null && Number.isFinite(opts.slippageBps)
+    ? Math.max(0, Math.min(10_000, Math.floor(opts.slippageBps)))
+    : appConfig.maxSlippageBps;
   const params = new URLSearchParams();
-  params.set("slippageBps", String(appConfig.maxSlippageBps));
+  params.set("slippageBps", String(slippageBps));
 
   if (opts.side === "buy") {
     params.set("inputMint", appConfig.solMint);
@@ -167,6 +174,7 @@ export async function fetchJupiterQuoteFull(opts: {
       inputMint: parsed.inputMint,
       outputMint: parsed.outputMint,
       priceImpactPct: parsed.priceImpactPct,
+      slippageBps,
       routeLabel: parsed.routeLabel,
       routePools: routePoolsFrom(body),
     };

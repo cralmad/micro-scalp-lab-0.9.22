@@ -186,6 +186,71 @@ export function checkExit(opts: {
   };
 }
 
+export interface ProfitFloor {
+  /** Líquido mínimo da venda total: custo real × (1 + lucro mínimo%). */
+  targetNetSol: number;
+  /**
+   * Piso bruto (lamports) que o otherAmountThreshold do quote enviado
+   * precisa alcançar: líquido = bruto − taxa estimada + rent recuperado,
+   * mesma conta do exitCheck/netSellEstimate.
+   */
+  floorGrossLamports: string;
+  feeEstSol: number;
+  rentRecoverySol: number;
+}
+
+/**
+ * Piso de execução da venda por lucro mínimo (caso InkLaunch live
+ * 2026-12-20: decisão +7,05%, fill 19s depois abaixo do custo — a
+ * diretriz era cumprida na decisão e violada no fill porque o minOut
+ * da tx era o slippage genérico, não o alvo). Com o piso ancorado no
+ * alvo, quote fresco abaixo dele não envia e tx que degrada reverte.
+ */
+export function profitFloor(opts: {
+  costBasisSol: number;
+  minProfitPct: number;
+  feeEstSol: number;
+  rentRecoverySol: number;
+}): ProfitFloor {
+  const targetNetSol = opts.costBasisSol * (1 + opts.minProfitPct / 100);
+  const grossSol = targetNetSol + opts.feeEstSol - opts.rentRecoverySol;
+  return {
+    targetNetSol,
+    // Epsilon: 0,101263 SOL × 1e9 em float passa 1 lamport do inteiro.
+    floorGrossLamports: String(Math.max(0, Math.ceil(grossSol * 1e9 - 1e-6))),
+    feeEstSol: opts.feeEstSol,
+    rentRecoverySol: opts.rentRecoverySol,
+  };
+}
+
+/**
+ * Slippage (bps) que faz o otherAmountThreshold do quote cair exatamente
+ * no piso: threshold = out × (1 − bps/10000) ≥ piso. null = out abaixo
+ * do piso (nem com slippage zero a venda paga o alvo — não enviar).
+ */
+export function slippageBpsForFloor(
+  outAmountRaw: string, floorGrossLamports: string
+): number | null {
+  let out: bigint, floor: bigint;
+  try {
+    out = BigInt(outAmountRaw);
+    floor = BigInt(floorGrossLamports);
+  } catch { return null; }
+  if (out <= 0n || floor < 0n || out < floor) return null;
+  if (floor === 0n) return 10_000;
+  // floor() no bps mantém threshold ≥ piso (bps menor = threshold maior).
+  return Number(((out - floor) * 10_000n) / out);
+}
+
+/** Quote enviado respeita o piso? (threshold é o mínimo garantido.) */
+export function quoteMeetsFloor(
+  otherAmountThresholdRaw: string, floorGrossLamports: string
+): boolean {
+  try {
+    return BigInt(otherAmountThresholdRaw) >= BigInt(floorGrossLamports);
+  } catch { return false; }
+}
+
 /** Recuo da 1ª compra: queda desde o topo observado pós-start. */
 export function firstBuyDipReached(opts: {
   priceUsd: number;

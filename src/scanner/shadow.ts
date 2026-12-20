@@ -15,6 +15,7 @@ import {
 } from "../signals/opportunity.js";
 import { fetchWithTimeout, sleep } from "../market/http-retry.js";
 import { executeLiveSwap, walletMintBalanceRaw } from "../execution/live.js";
+import { profitFloor } from "../manual/manual-core.js";
 import { closeEmptyMintAta } from "../execution/ata-close.js";
 import { appConfig } from "../config.js";
 import {
@@ -220,6 +221,8 @@ export async function runScannerShadow(
     balBeforeRaw?: string; liveDryRun?: boolean;
     /** Rent ATA estimado do ciclo (pago na compra, recuperado no close). */
     rentEstSol?: number; ataExistedBefore?: boolean;
+    /** TP aguardando quote fresco ≥ piso: não redispara até aqui (SL/drenagem livres). */
+    tpFloorCooldownUntilMs?: number;
   }
   const slots = new Map<string, Slot>();
   /** TPs por mint na rodada: janela exaurida após repetição. */
@@ -317,13 +320,17 @@ export async function runScannerShadow(
       // antes do SL cheio (ciclo 0/5: entry_invalidated mediano -6%
       // decisão; Adriano corta perda ~-2% olhando o tick). Fluxo/
       // capitulação têm tese de grind/repique e ficam fora.
-      else if (slot.profile === "fluxo" && priceAgeMs <= 30_000)
+      else if (slot.profile === "fluxo" && priceAgeMs <= 30_000) {
         reason = fluxoExitReason(ageMin * 60, pnlPct);
+        if (reason === "take_profit" && nowMs < (slot.tpFloorCooldownUntilMs ?? 0))
+          reason = null;
+      }
       else if (ageMin * 60 >= 30 && ageMin <= 2 && priceAgeMs <= 30_000 && pnlPct <= -1.5 &&
         (slot.profile === "nascimento" || slot.profile === "frenetico" || slot.profile === "oscilante"))
         reason = "sem_tracao_saida_rapida";
       else if (ageMin * 60 >= 20 && priceAgeMs <= 30_000 && pnlPct <= -slot.slPct) reason = ageMin <= 2 ? "entry_invalidated" : "stop_loss";
-      else if (ageMin * 60 >= 20 && priceAgeMs <= 30_000 && pnlPct >= Math.max(slot.tpPct - Math.floor(ageMin / 3) * 0.5, 1)) reason = "take_profit";
+      else if (ageMin * 60 >= 20 && priceAgeMs <= 30_000 && pnlPct >= Math.max(slot.tpPct - Math.floor(ageMin / 3) * 0.5, 1) &&
+        nowMs >= (slot.tpFloorCooldownUntilMs ?? 0)) reason = "take_profit";
       else if (ageMin >= 30) reason = "exposicao_maxima_30min";
       else if (ageMin >= slot.risk.maxExposureMin + slot.extendedMin) {
         // Adriano: tempo não é motivo; sair só com lateral-para-baixo
@@ -393,13 +400,59 @@ export async function runScannerShadow(
             }
             return;
           }
+          // TP com lucro garantido no fill (mesmo piso do manual,
+          // InkLaunch 2026-12-20): alvo líquido = custo real ×
+          // (1 + TP efetivo do gatilho); tpPct já inclui drag de
+          // custos. SL/drenagem/timeout sem piso — sair é prioridade.
+          const tpEffPct = slot.profile === "fluxo" ? 2
+            : Math.max(slot.tpPct - Math.floor(ageMin / 3) * 0.5, 1);
+          const floor = reason === "take_profit"
+            ? profitFloor({
+                costBasisSol: slot.buyCostSol ?? slot.risk.lotSol,
+                minProfitPct: tpEffPct,
+                feeEstSol: 0.00002,
+                rentRecoverySol: slot.ataExistedBefore === false
+                  ? Math.max(0, (slot.rentEstSol ?? rentEstSolForMint(slot.mint)) - 0.00001)
+                  : 0,
+              })
+            : null;
           for (let attempt = 1; attempt <= 5; attempt++) {
             try {
               const sell = await executeLiveSwap({
                 mint: slot.mint, side: "sell", midUsd: price ?? slot.entryPriceUsd,
                 notionalUsd: slot.risk.lotSol * solPx, tokensRaw: slot.tokensRaw,
                 reason: `scanner_slot_${reason}`,
+                minOutLamports: floor?.floorGrossLamports,
               });
+              if (floor && (sell.belowFloor || sell.abortedGate)) {
+                // Quote fresco degradou abaixo do piso: nada enviado.
+                // Restaura o slot (desfaz liberação/resumo/cooldown de
+                // reentrada) e reavalia após cooldown curto; SL e
+                // drenagem seguem livres durante a espera.
+                journal("venda_tp_abaixo_do_piso", {
+                  symbol: slot.symbol, mint: slot.mint, reason, attempt,
+                  profitFloor: floor, tpEffPct,
+                  quoteFrescoPreEnvio: {
+                    outAmount: sell.quoteOutAmount ?? null,
+                    threshold: sell.quoteThreshold ?? null,
+                    slippageBps: sell.quoteSlippageBps ?? null,
+                  },
+                  attemptLog: sell.attemptLog ?? null,
+                  note: "quote fresco abaixo do piso do TP: nada enviado, slot restaurado",
+                });
+                console.log(`[shadow] TP_ABAIXO_DO_PISO ${slot.symbol} alvo=${floor.targetNetSol.toFixed(6)} SOL — slot restaurado, aguardando quote`);
+                slot.tpFloorCooldownUntilMs = Date.now() + 15_000;
+                if (!slots.has(slot.mint)) {
+                  slots.set(slot.mint, slot);
+                  summary.slotsClosed = Math.max(0, summary.slotsClosed - 1);
+                  summary.slotPnlSimSol -= pnlSol;
+                  const tpN = (tpCountByMint.get(slot.mint) ?? 1) - 1;
+                  if (tpN > 0) tpCountByMint.set(slot.mint, tpN);
+                  else tpCountByMint.delete(slot.mint);
+                  if (token) token.cooldownUntilMs = 0;
+                }
+                return;
+              }
               // Varredura de resíduo: saldo além do baseline pré-compra
               // após a venda total é sobra do fill (recebido > registrado)
               // — vende antes do close da ATA, nunca deixa em silêncio.
@@ -465,6 +518,13 @@ export async function runScannerShadow(
                 symbol: slot.symbol, mint: slot.mint, reason, attempt,
                 signature: sell.signature, dryRun: sell.dryRun, error: sell.error,
                 pnlRealSol, buyCostSol: slot.buyCostSol, sellNetSol: sell.fill?.costSol,
+                profitFloor: floor,
+                quoteEnviado: {
+                  outAmount: sell.quoteOutAmount ?? null,
+                  threshold: sell.quoteThreshold ?? null,
+                  slippageBps: sell.quoteSlippageBps ?? null,
+                },
+                attemptLog: sell.attemptLog ?? null,
               });
               if (sell.ok && shouldCloseAtaAfterSell({ sellOk: sell.ok })) {
                 const adj = await closeAtaAfterSell({

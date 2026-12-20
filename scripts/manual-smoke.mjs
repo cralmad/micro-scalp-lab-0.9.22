@@ -14,7 +14,7 @@ import {
   validateManualParams, checkExit, firstBuyDipReached, rebuySignal,
   applyBuy, applySell, emptyPosition, absoluteRiskFlags,
   divergencePct, executableRebuyCheck, firstBuyExecutableCheck, routeAlert,
-  summarizeByMode,
+  summarizeByMode, profitFloor, slippageBpsForFloor, quoteMeetsFloor,
 } from "../src/manual/manual-core.ts";
 import {
   clearAutoHistoryOffline, clearManualHistoryOffline,
@@ -39,6 +39,26 @@ assert.equal(checkExit({ netSellSol: 0.105, costBasisSol: 0.1, minProfitPct: 5, 
 assert.equal(checkExit({ netSellSol: 0.097, costBasisSol: 0.1, minProfitPct: 5, stopLossPct: 3 }).reason, "stop_loss");
 assert.equal(checkExit({ netSellSol: 0.1, costBasisSol: 0.1, minProfitPct: 5, stopLossPct: 3 }).reason, null);
 assert.equal(firstBuyDipReached({ priceUsd: 0.9, peakPriceUsd: 1, dipPct: 10 }).reached, true);
+// piso de lucro mínimo (caso InkLaunch live 2026-12-20: custo 0,052072093,
+// lucro 5%, decisão +7,05%, fill abaixo do custo)
+{
+  const floor = profitFloor({ costBasisSol: 0.052072093, minProfitPct: 5,
+    feeEstSol: 0.00002, rentRecoverySol: 0.000757 });
+  assert.ok(Math.abs(floor.targetNetSol - 0.05467569765) < 1e-9, "alvo líquido custo×1,05");
+  // bruto mínimo: alvo + taxa − rent recuperado
+  assert.equal(floor.floorGrossLamports, "53938698", "piso bruto em lamports");
+  // quote da decisão InkLaunch (out 55.503.017) comportava slippage até o piso
+  const bps = slippageBpsForFloor("55503017", floor.floorGrossLamports);
+  assert.ok(bps > 0 && bps < 300, `slippage apertado ${bps}bps < genérico 300`);
+  const threshold = Math.floor(55503017 * (1 - bps / 10000));
+  assert.ok(threshold >= Number(floor.floorGrossLamports), "threshold cai no piso ou acima");
+  // quote degradado abaixo do piso: nem slippage zero paga o alvo
+  assert.equal(slippageBpsForFloor("51748703", floor.floorGrossLamports), null,
+    "out abaixo do piso não envia");
+  assert.equal(quoteMeetsFloor("53837927", floor.floorGrossLamports), false,
+    "threshold genérico 3% ficava abaixo do piso");
+  assert.equal(quoteMeetsFloor(floor.floorGrossLamports, floor.floorGrossLamports), true);
+}
 assert.equal(rebuySignal({ priceUsd: 0.97, lastBuyPriceUsd: 1, dipMinPct: 2, dipMaxPct: 5 }).kind, "dentro_do_range");
 assert.equal(rebuySignal({ priceUsd: 0.9, lastBuyPriceUsd: 1, dipMinPct: 2, dipMaxPct: 5 }).kind, "fora_do_range_alem_do_max");
 let pos = applyBuy(emptyPosition(), { tokensRaw: 100n, costSol: 0.1, priceUsd: 1 });
@@ -751,6 +771,159 @@ assert.ok(dossierDirs().length >= 4, "dossiês em disco");
 
   writeFileSync(join(liveDir, "stop-request.json"), "{}");
   await liveRuntime;
+}
+
+// ---- LIVE simulado: lucro mínimo garantido no fill (caso InkLaunch
+// 2026-12-20: decisão +7,05%, quote degradou e fill veio abaixo do custo)
+{
+  const floorDir = mkdtempSync(join(tmpdir(), "manual-smoke-floor-"));
+  const L = M("L"), V = M("V"), S = M("S");
+  for (const m of [L, V, S]) { prices.set(m, 1); execPrices.set(m, 1); walletRaw.set(m, 0n); }
+  let floorSeq = 0;
+  const floorQueue = { seq: 0, commands: [] };
+  const sendFloor = (cmd) => {
+    const full = { ...cmd, seq: ++floorSeq, issuedAtMs: Date.now() };
+    floorQueue.seq = floorSeq; floorQueue.commands.push(full);
+    writeFileSync(join(floorDir, "commands.json"), JSON.stringify(floorQueue));
+  };
+  const readFloorState = () => JSON.parse(readFileSync(join(floorDir, "state.json"), "utf8"));
+  const floorSlot = (mint) => readFloorState().slots.find((s) => s.mint === mint);
+  const floorEvents = (id) => readFileSync(join(floorDir, id, "events.jsonl"), "utf8")
+    .split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const floorDossier = (id) => JSON.parse(readFileSync(join(floorDir, id, "dossier.json"), "utf8"));
+  async function waitFloor(label, fn, ms = 15000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try { const v = fn(); if (v) return v; } catch {}
+      await sleep(60);
+    }
+    throw new Error("timeout floor: " + label + " state=" + JSON.stringify(readFloorState()).slice(0, 1200));
+  }
+  const sellCalls = []; // {mint, minOutLamports}
+  let degradeL = true;  // 1ª venda de L: quote fresco abaixo do piso
+  let revertV = true;   // 1ª venda de V: tx reverte por slippage
+  const depsFloor = {
+    ...deps,
+    executeSwap: async (o) => {
+      if (o.side === "buy") {
+        const q = await deps.quoteBuy(o.mint, o.sol);
+        walletRaw.set(o.mint, (walletRaw.get(o.mint) ?? 0n) + BigInt(q.outAmount));
+        return { ok: true, dryRun: false, tokensRaw: q.outAmount,
+          quoteOutAmount: q.outAmount, actualReceivedRaw: q.outAmount,
+          fillConfirmedOnchain: true, signature: "sigBuy" + o.mint[0],
+          costSol: o.sol + 0.00002 + o.rentEstSol, routeLabel: "FakeAMM",
+          priceImpactPct: 0.1, ataExistedBefore: false };
+      }
+      sellCalls.push({ mint: o.mint, minOutLamports: o.minOutLamports ?? null });
+      const q = await deps.quoteSell(o.mint, o.tokensRaw);
+      if (o.mint === L && degradeL) {
+        degradeL = false;
+        // Quote fresco pré-envio degradou p/ abaixo do custo (InkLaunch).
+        return { ok: false, dryRun: false, belowFloor: true, abortedGate: true,
+          error: "gate piso lucro: quote fresco abaixo do piso — não envia, mantém posição",
+          quoteOutAmount: "51748703", quoteThreshold: "51748703", quoteSlippageBps: 281,
+          attemptLog: [{ attempt: 1, outcome: "abaixo_do_piso_sem_envio",
+            quoteOutAmount: "51748703", quoteThreshold: "51748703",
+            slippageBps: 281, minOutLamports: o.minOutLamports }] };
+      }
+      if (o.mint === V && revertV) {
+        revertV = false;
+        return { ok: false, dryRun: false, signature: "sigRevertV",
+          error: "custom program error: 0x1771 slippage",
+          quoteOutAmount: q.outAmount, quoteThreshold: o.minOutLamports,
+          quoteSlippageBps: 120,
+          attemptLog: [{ attempt: 1, outcome: "revertida", signature: "sigRevertV",
+            quoteOutAmount: q.outAmount, quoteThreshold: o.minOutLamports,
+            slippageBps: 120, minOutLamports: o.minOutLamports, feeLamports: 17566,
+            error: "custom program error: 0x1771 slippage" }] };
+      }
+      walletRaw.set(o.mint, (walletRaw.get(o.mint) ?? 0n) - o.tokensRaw);
+      return { ok: true, dryRun: false, tokensRaw: o.tokensRaw.toString(),
+        signature: "sigSell" + o.mint[0] + Math.random(),
+        costSol: Number(q.otherAmountThreshold) / 1e9 - 0.00002,
+        routeLabel: "FakeAMM", priceImpactPct: 0.1,
+        quoteOutAmount: q.outAmount, quoteThreshold: q.otherAmountThreshold,
+        quoteSlippageBps: 120,
+        attemptLog: [{ attempt: 1, outcome: "enviada", quoteOutAmount: q.outAmount,
+          quoteThreshold: q.otherAmountThreshold, slippageBps: 120,
+          minOutLamports: o.minOutLamports }] };
+    },
+    closeAta: async (mint) => (walletRaw.get(mint) ?? 0n) === 0n
+      ? { ok: true, skipped: false, rentRecoveredSol: 0.000767, signature: "sigClose", detail: "fechada" }
+      : { ok: true, skipped: true, rentRecoveredSol: 0, detail: "saldo residual" },
+  };
+  const floorRuntime = runManual({ dataDir: floorDir, mode: "live", deps: depsFloor,
+    pollMs: 50, candleMs: 600_000, retrySleepMs: 10, watchWallet: M("W") });
+  await waitFloor("boot floor", () => readFloorState().running);
+
+  // L: decisão de lucro, quote fresco degrada abaixo do piso -> não vende
+  sendFloor({ id: "addL", command: "add_opportunity", params: {
+    mint: L, firstBuySol: 0.05, minProfitPct: 5, firstBuyDipPct: 0, stopLossPct: 20 } });
+  await waitFloor("L em posição", () => floorSlot(L)?.position.buys === 1);
+  const idL = floorSlot(L).id;
+  prices.set(L, 1.1); execPrices.set(L, 1.1); // +10%: decisão lucro mínimo
+  await waitFloor("L aguardando piso", () => floorSlot(L)?.sellWaitingFloor);
+  assert.ok(floorSlot(L), "posição mantida abaixo do piso");
+  assert.equal(floorSlot(L).position.sells, 0, "nada vendido abaixo do piso");
+  assert.ok(sellCalls.find((c) => c.mint === L)?.minOutLamports,
+    "executor recebeu o piso minOut");
+  const abaixo = floorEvents(idL).find((e) => e.type === "venda_lucro_abaixo_do_piso");
+  assert.ok(abaixo, "evento venda_lucro_abaixo_do_piso no dossiê");
+  assert.ok(abaixo.profitFloor.targetNetSol > 0.05, "piso registrado na decisão/evento");
+  assert.equal(abaixo.quoteFrescoPreEnvio.threshold, "51748703",
+    "quote fresco pré-envio registrado");
+  assert.ok(floorEvents(idL).find((e) => e.type === "decisao_venda")?.profitFloor,
+    "decisão registra o piso calculado");
+  // quote volta a pagar o alvo: vende com fill >= piso
+  await waitFloor("L vendido >= piso", () => !floorSlot(L));
+  const dosL = floorDossier(idL);
+  assert.equal(dosL.result.exitReason, "lucro_minimo");
+  assert.ok(dosL.result.finalPnlPct >= 5,
+    `fill respeitou lucro mínimo 5% (${dosL.result.finalPnlPct}%)`);
+  const fillL = floorEvents(idL).find((e) => e.type === "fill_venda");
+  assert.ok(fillL.netVsFloorSol >= 0, "líquido do fill >= piso");
+  assert.equal(fillL.quoteThreshold, fillL.attemptLog[0].quoteThreshold,
+    "fill registra o quote realmente enviado");
+  assert.ok(fillL.quoteDecisao, "quote da decisão registrado à parte");
+
+  // V: tx reverte por slippage -> requota e vende na tentativa seguinte
+  sendFloor({ id: "addV", command: "add_opportunity", params: {
+    mint: V, firstBuySol: 0.05, minProfitPct: 5, firstBuyDipPct: 0, stopLossPct: 20 } });
+  await waitFloor("V em posição", () => floorSlot(V)?.position.buys === 1);
+  const idV = floorSlot(V).id;
+  prices.set(V, 1.1); execPrices.set(V, 1.1);
+  await waitFloor("V vendido após reversão", () => !floorSlot(V));
+  assert.ok(floorDossier(idV).result.finalPnlPct >= 5, "V fill >= lucro mínimo");
+  const falhaV = floorEvents(idV).find((e) => e.type === "venda_falhou");
+  assert.ok(falhaV?.attemptLog?.some((a) => a.outcome === "revertida" && a.feeLamports === 17566),
+    "reversão com custo de fee registrada");
+
+  // S: stop-loss NÃO tem piso — vende abaixo sem minOut
+  sendFloor({ id: "addS", command: "add_opportunity", params: {
+    mint: S, firstBuySol: 0.05, minProfitPct: 5, firstBuyDipPct: 0, stopLossPct: 20 } });
+  await waitFloor("S em posição", () => floorSlot(S)?.position.buys === 1);
+  const idS = floorSlot(S).id;
+  prices.set(S, 0.7); execPrices.set(S, 0.7);
+  await waitFloor("S vendido no SL", () => !floorSlot(S));
+  assert.equal(floorDossier(idS).result.exitReason, "stop_loss");
+  assert.equal(sellCalls.find((c) => c.mint === S)?.minOutLamports, null,
+    "SL sem piso: sair é prioridade");
+
+  // Y: Vender agora (botão dele) NÃO tem piso, mesmo abaixo do alvo
+  const Y = M("Y");
+  prices.set(Y, 1); execPrices.set(Y, 1); walletRaw.set(Y, 0n);
+  sendFloor({ id: "addY", command: "add_opportunity", params: {
+    mint: Y, firstBuySol: 0.05, minProfitPct: 5, firstBuyDipPct: 0, stopLossPct: 20 } });
+  await waitFloor("Y em posição", () => floorSlot(Y)?.position.buys === 1);
+  const idY = floorSlot(Y).id;
+  sendFloor({ id: "sellY", command: "sell_now", slotId: idY });
+  await waitFloor("Y vendido manual", () => !floorSlot(Y));
+  assert.equal(floorDossier(idY).result.exitReason, "venda_manual");
+  assert.equal(sellCalls.find((c) => c.mint === Y)?.minOutLamports, null,
+    "Vender agora sem piso: ordem dele executa");
+
+  writeFileSync(join(floorDir, "stop-request.json"), "{}");
+  await floorRuntime;
 }
 
 console.log("smoke:manual OK", { dossiers: dossierDirs().length, datasetRows: rows.length, dataDir });

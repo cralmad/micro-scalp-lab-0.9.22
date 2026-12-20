@@ -15,9 +15,11 @@ import {
   divergencePct, emptyPosition, excursionStats, executableBuyPriceUsd,
   executableRebuyCheck, executableSellPriceUsd, firstBuyDipReached,
   firstBuyExecutableCheck, parseManualCommandQueue, rebuySignal,
+  profitFloor, quoteMeetsFloor,
   riskMaterialSnapshot, routeAlert, summarizeByMode,
   validateManualParams, validateManualRebuySol,
   type ManualCommand, type ManualParams, type PositionAccounting,
+  type ProfitFloor,
   type RouteAlert, type RoutePoolInfo,
 } from "./manual-core.js";
 import { Dossier, dossierId, listDossiers, type DossierStatus } from "./dossier.js";
@@ -62,6 +64,14 @@ export interface SwapResult {
   actualReceivedRaw?: string;
   /** false = tokensRaw é o quote, posição a reconciliar pelo saldo. */
   fillConfirmedOnchain?: boolean;
+  /** otherAmountThreshold/slippage do quote REALMENTE enviado. */
+  quoteThreshold?: string;
+  quoteSlippageBps?: number;
+  /** Quote fresco abaixo do piso de lucro: nada enviado, manter posição. */
+  belowFloor?: boolean;
+  abortedGate?: boolean;
+  /** Tentativas do executor (quotes frescos, reversões, fees). */
+  attemptLog?: unknown[];
 }
 
 export interface ManualDeps {
@@ -83,6 +93,8 @@ export interface ManualDeps {
     mint: string; side: "buy" | "sell"; sol?: number; tokensRaw?: bigint;
     priceUsd: number; reason: string; decimals: number; solPriceUsd: number;
     mode: ManualMode; rentEstSol: number; ataExistedBefore: boolean | null;
+    /** Piso bruto (lamports) da venda por lucro mínimo; ausente = sem piso. */
+    minOutLamports?: string;
   }) => Promise<SwapResult>;
   closeAta: (mint: string, mode: ManualMode) => Promise<{
     ok: boolean; skipped?: boolean; rentRecoveredSol: number;
@@ -109,10 +121,26 @@ async function defaultExecuteSwap(
     }
     const q = await market.quoteSell(opts.mint, opts.tokensRaw!);
     if (!q.ok) return { ok: false, error: q.error, dryRun: true };
+    // Piso de lucro também no paper: quote fresco (requote aqui, na
+    // hora do envio simulado) abaixo do piso não "vende" — e o fill
+    // simulado é pelo threshold garantido, não pelo outAmount otimista.
+    if (opts.minOutLamports && !quoteMeetsFloor(q.otherAmountThreshold, opts.minOutLamports)) {
+      return {
+        ok: false, dryRun: true, belowFloor: true, abortedGate: true,
+        error: `gate piso lucro: quote fresco abaixo do piso (threshold ${q.otherAmountThreshold} < piso ${opts.minOutLamports} lamports) — não envia, mantém posição`,
+        quoteOutAmount: q.outAmount, quoteThreshold: q.otherAmountThreshold,
+        quoteSlippageBps: q.slippageBps,
+        attemptLog: [{ attempt: 1, outcome: "abaixo_do_piso_sem_envio",
+          quoteOutAmount: q.outAmount, quoteThreshold: q.otherAmountThreshold,
+          slippageBps: q.slippageBps, minOutLamports: opts.minOutLamports }],
+      };
+    }
     return {
       ok: true, dryRun: true, tokensRaw: opts.tokensRaw!.toString(),
-      costSol: Number(q.outAmount) / 1e9 - FEE_EST_SOL,
+      costSol: Number(opts.minOutLamports ? q.otherAmountThreshold : q.outAmount) / 1e9 - FEE_EST_SOL,
       routeLabel: q.routeLabel, routePools: q.routePools as RoutePoolInfo[] | undefined, priceImpactPct: q.priceImpactPct,
+      quoteOutAmount: q.outAmount, quoteThreshold: q.otherAmountThreshold,
+      quoteSlippageBps: q.slippageBps,
     };
   }
   // live-dry / live real: mesmo executor do automático. Decimals são
@@ -127,6 +155,7 @@ async function defaultExecuteSwap(
   const r = await executeLiveSwap({
     mint: opts.mint, side: opts.side, midUsd: opts.priceUsd,
     notionalUsd, tokensRaw: opts.tokensRaw?.toString(), reason: opts.reason,
+    minOutLamports: opts.minOutLamports,
   });
   let costSol = r.fill?.costSol;
   // Dry-run: quote não inclui rent; soma se a ATA não existia (ciclo paga
@@ -145,6 +174,11 @@ async function defaultExecuteSwap(
     routeLabel: r.routeLabel, priceImpactPct: r.priceImpactPct,
     ataExistedBefore: r.ataExistedBefore, balBeforeRaw: r.balBeforeRaw,
     quoteOutAmount: r.quoteOutAmount,
+    quoteThreshold: r.quoteThreshold,
+    quoteSlippageBps: r.quoteSlippageBps,
+    belowFloor: r.belowFloor,
+    abortedGate: r.abortedGate,
+    attemptLog: r.attemptLog,
     actualReceivedRaw: r.actualReceivedRaw,
     fillConfirmedOnchain: r.fillConfirmedOnchain,
   };
@@ -235,6 +269,11 @@ interface Slot {
   lastResidual?: {
     residualRaw: string; sweptRaw: string; sweepNetSol: number;
     verified: boolean; atMs: number; detail: string;
+  } | null;
+  /** Venda por lucro aguardando quote fresco ≥ piso (posição mantida). */
+  sellWaitingFloor?: {
+    targetNetSol: number; floorGrossLamports: string;
+    lastQuoteNetSol: number | null; sinceMs: number; attempts: number;
   } | null;
 }
 
@@ -472,6 +511,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       positionUnconfirmedOnchain: !!s.positionUnconfirmedOnchain,
       pendingFillReconcile: s.pendingFillReconcile ?? null,
       lastResidual: s.lastResidual ?? null,
+      sellWaitingFloor: s.sellWaitingFloor ?? null,
       priceDataAgeMs: s.priceChangedAtMs ? now - s.priceChangedAtMs : null,
     };
   }
@@ -582,7 +622,8 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
 
   async function serializedSwap(
     s: Slot, side: "buy" | "sell", sol: number | undefined,
-    tokensRaw: bigint | undefined, reason: string
+    tokensRaw: bigint | undefined, reason: string,
+    minOutLamports?: string
   ): Promise<SwapResult> {
     const run = async () => {
       if (!solPriceUsd) await refreshSolPrice();
@@ -591,6 +632,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         priceUsd: s.lastPriceUsd ?? 0, reason, decimals: s.decimals,
         solPriceUsd: solPriceUsd ?? 150, mode: opts.mode,
         rentEstSol: s.rentEstSol, ataExistedBefore: s.ataExistedBefore,
+        minOutLamports,
       });
     };
     const p = swapMutex.then(run, run);
@@ -598,10 +640,23 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     return p;
   }
 
+  function rentRecoverySol(s: Slot): number {
+    return s.rentPaidInCycleSol > 0 ? s.rentEstSol - ATA_CLOSE_FEE_SOL : 0;
+  }
+
   function netSellEstimate(s: Slot, q: ExecutableQuote): number {
     const gross = Number(q.otherAmountThreshold) / 1e9;
-    const rentRecovery = s.rentPaidInCycleSol > 0 ? s.rentEstSol - ATA_CLOSE_FEE_SOL : 0;
-    return gross - FEE_EST_SOL + rentRecovery;
+    return gross - FEE_EST_SOL + rentRecoverySol(s);
+  }
+
+  /** Piso da venda por lucro mínimo, na mesma conta do exitCheck. */
+  function sellProfitFloor(s: Slot): ProfitFloor {
+    return profitFloor({
+      costBasisSol: s.position.costBasisSol,
+      minProfitPct: s.params.minProfitPct,
+      feeEstSol: FEE_EST_SOL,
+      rentRecoverySol: rentRecoverySol(s),
+    });
   }
 
   /** Enriquece pools da rota com liquidez conhecida dos candidatos. */
@@ -863,16 +918,57 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     }) : null;
     const sellDivergence = divergenceInfo(s, execSellPriceUsd, "quote_venda");
     const sellRoute = checkRouteAlert(s, quote, "decisao", `venda_${reason}`);
+    // Lucro mínimo garantido no fill (InkLaunch 2026-12-20): piso
+    // ancorado no alvo vai ao executor, que requota imediatamente
+    // antes de enviar com slippage apertado p/ o threshold cair no
+    // piso. SL/drenagem/Vender agora NÃO têm piso — sair é prioridade.
+    const floor = reason === "lucro_minimo" ? sellProfitFloor(s) : null;
     d.event("decisao_venda", {
       reason, trigger, quote,
       netSellEstSol: quote?.ok ? netSellEstimate(s, quote) : null,
       costBasisSol: s.position.costBasisSol,
+      profitFloor: floor,
       executablePriceUsd: execSellPriceUsd, divergence: sellDivergence,
       routeAlert: sellRoute,
     });
     let lastError = "venda falhou";
     for (let attempt = 1; attempt <= 3; attempt++) {
-      const r = await serializedSwap(s, "sell", undefined, held, `manual_${reason}`);
+      const r = await serializedSwap(
+        s, "sell", undefined, held, `manual_${reason}`, floor?.floorGrossLamports);
+      if (floor && (r.belowFloor || r.abortedGate)) {
+        // Quote fresco degradou abaixo do piso entre decisão e envio:
+        // nada foi enviado, posição mantida, reavalia no próximo ciclo
+        // (cooldown curto p/ não martelar a Jupiter a cada poll).
+        const lastQuoteNetSol = r.quoteThreshold
+          ? Number(r.quoteThreshold) / 1e9 - FEE_EST_SOL + rentRecoverySol(s)
+          : null;
+        s.sellWaitingFloor = {
+          targetNetSol: floor.targetNetSol,
+          floorGrossLamports: floor.floorGrossLamports,
+          lastQuoteNetSol,
+          sinceMs: s.sellWaitingFloor?.sinceMs ?? Date.now(),
+          attempts: (s.sellWaitingFloor?.attempts ?? 0) + 1,
+        };
+        s.busy = false;
+        s.status = "em_posicao";
+        s.pendingIntent = null;
+        s.sellCooldownUntilMs = Date.now() + 5_000;
+        d.event("venda_lucro_abaixo_do_piso", {
+          reason, attempt, profitFloor: floor,
+          quoteFrescoPreEnvio: {
+            outAmount: r.quoteOutAmount ?? null,
+            threshold: r.quoteThreshold ?? null,
+            slippageBps: r.quoteSlippageBps ?? null,
+            netSellEstSol: lastQuoteNetSol,
+          },
+          attemptLog: r.attemptLog ?? null,
+          note: "quote fresco abaixo do piso de lucro mínimo: nada enviado, posição mantida, reavalia no próximo ciclo",
+        });
+        uiEvent("venda_lucro_abaixo_do_piso", s,
+          `aguardando piso ${floor.targetNetSol.toFixed(6)} SOL (quote fresco ${lastQuoteNetSol?.toFixed(6) ?? "?"} SOL)`);
+        syncDossier(s); persist(); writeState(true);
+        return { ok: false, error: r.error ?? "quote abaixo do piso de lucro" };
+      }
       if (r.ok && r.costSol != null) {
         if (r.signature) s.ownSignatures.push(r.signature);
         const basisBefore = s.position.costBasisSol;
@@ -1011,8 +1107,21 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           route: r.routeLabel ?? quote?.routeLabel ?? null,
           priceImpactPct: r.priceImpactPct ?? quote?.priceImpactPct ?? null,
           feeLamports: r.feeLamports ?? null,
-          quoteOutAmount: quote?.outAmount ?? null,
-          quoteThreshold: quote?.otherAmountThreshold ?? null,
+          // Quote REALMENTE enviado pelo executor (requote pré-envio),
+          // não o quote da decisão — registrar o da decisão foi o que
+          // fez o fill InkLaunch parecer abaixo do threshold.
+          quoteOutAmount: r.quoteOutAmount ?? quote?.outAmount ?? null,
+          quoteThreshold: r.quoteThreshold ?? quote?.otherAmountThreshold ?? null,
+          quoteSlippageBps: r.quoteSlippageBps ?? quote?.slippageBps ?? null,
+          quoteDecisao: quote ? {
+            outAmount: quote.outAmount, threshold: quote.otherAmountThreshold,
+            slippageBps: quote.slippageBps ?? null,
+          } : null,
+          profitFloor: floor,
+          netVsFloorSol: floor
+            ? r.costSol + sweepNetSol + ataAdjustmentSol - floor.targetNetSol
+            : null,
+          attemptLog: r.attemptLog ?? null,
           basisBeforeSol: basisBefore, ata: ataInfo, ataAdjustmentSol,
           sweepNetSol, sweptRaw: sweptRaw.toString(),
           residualRaw: residualRaw.toString(), residualVerified,
@@ -1036,6 +1145,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           samplesCount: samples.length,
         };
         s.status = "fechado";
+        s.sellWaitingFloor = null;
         s.busy = false;
         s.pendingIntent = null;
         forwards.push({
@@ -1062,7 +1172,10 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         return { ok: true };
       }
       lastError = r.error ?? lastError;
-      d.event("venda_falhou", { reason, attempt, error: lastError, signature: r.signature ?? null });
+      d.event("venda_falhou", {
+        reason, attempt, error: lastError, signature: r.signature ?? null,
+        profitFloor: floor, attemptLog: r.attemptLog ?? null,
+      });
       if (attempt < 3) await sleep(retrySleepMs);
     }
     s.busy = false;
@@ -1571,6 +1684,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         });
         s.lastQuoteSell = { ...quoteSell, netSellEstSol: net };
         s.lastExitCheck = { ...exit };
+        if (exit.reason !== "lucro_minimo") s.sellWaitingFloor = null;
         if (Number.isFinite(exit.pnlPct)) {
           s.pnlSamplesPct.push(exit.pnlPct);
           if (s.pnlSamplesPct.length > 5000) s.pnlSamplesPct.shift();

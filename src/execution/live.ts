@@ -37,6 +37,10 @@ import {
   type LiveErrorClass,
 } from "./jupiter-errors.js";
 import {
+  quoteMeetsFloor,
+  slippageBpsForFloor,
+} from "../manual/manual-core.js";
+import {
   hasPrivateKeyConfigured,
   loadKeypairFromEnv,
   publicKeyBase58,
@@ -55,6 +59,23 @@ export type LivePreSendGate = (info: {
   otherAmountThreshold: string;
   priceImpactPct: number;
 }) => { ok: true } | { ok: false; detail: string };
+
+/** Uma tentativa de execução (quote fresco → envio), p/ dossiê/journal. */
+export interface LiveAttemptLog {
+  attempt: number;
+  /** Quote realmente usado nesta tentativa (não o da decisão). */
+  quoteOutAmount?: string;
+  quoteThreshold?: string;
+  slippageBps?: number;
+  minOutLamports?: string;
+  outcome:
+    | "enviada" | "abaixo_do_piso_sem_envio" | "revertida"
+    | "falhou" | "gate_recusou" | "quote_falhou" | "build_falhou";
+  signature?: string;
+  error?: string;
+  /** Fee conhecida da tx revertida/falha on-chain (lamports). */
+  feeLamports?: number;
+}
 
 export interface LiveExecResult {
   ok: boolean;
@@ -104,6 +125,14 @@ export interface LiveExecResult {
   fillConfirmedOnchain?: boolean;
   /** Classe de erro p/ recovery distinta no caller (L1 cooldown / circuit). */
   errorClass?: LiveErrorClass;
+  /** otherAmountThreshold do quote REALMENTE enviado (não o da decisão). */
+  quoteThreshold?: string;
+  /** slippageBps do quote realmente enviado. */
+  quoteSlippageBps?: number;
+  /** Quote fresco ficou abaixo do piso de lucro: nada foi enviado. */
+  belowFloor?: boolean;
+  /** Tentativas desta execução (quotes, reversões, fees). */
+  attemptLog?: LiveAttemptLog[];
 }
 
 function decimals(): number {
@@ -423,6 +452,16 @@ export async function executeLiveSwap(opts: {
    * Se `{ ok:false }` → aborta sem enviar (não reusa tx/quote antigo).
    */
   preSendGate?: LivePreSendGate;
+  /**
+   * Sell com lucro mínimo garantido no fill: piso bruto (lamports) que
+   * o otherAmountThreshold do quote enviado precisa alcançar. Quote
+   * fresco abaixo do piso NÃO envia (abortedGate/belowFloor, caller
+   * mantém a posição e reavalia); slippage é apertado para o threshold
+   * cair no piso, então degradação entre quote e execução reverte em
+   * vez de preencher abaixo do alvo (InkLaunch live 2026-12-20).
+   * SL/drenagem/venda manual NÃO passam piso — sair é prioridade.
+   */
+  minOutLamports?: string;
 }): Promise<LiveExecResult> {
   const dryRun =
     appConfig.liveDryRun ||
@@ -557,6 +596,10 @@ export async function executeLiveSwap(opts: {
   let lastImpact: number | undefined;
   let lastQuoteIn = "0";
   let lastQuoteOut = "0";
+  let lastQuoteThreshold: string | undefined;
+  let lastQuoteSlippageBps: number | undefined;
+  const attemptLog: LiveAttemptLog[] = [];
+  const minOut = opts.side === "sell" ? opts.minOutLamports : undefined;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (attempt > 1) {
@@ -702,7 +745,7 @@ export async function executeLiveSwap(opts: {
       }
     }
 
-    const quote = await fetchJupiterQuoteFull({
+    let quote = await fetchJupiterQuoteFull({
       side: opts.side,
       mint: (opts.mint ?? appConfig.mint),
       notionalUsd: opts.notionalUsd,
@@ -710,6 +753,7 @@ export async function executeLiveSwap(opts: {
       tokenAmountRaw: opts.side === "sell" ? sellAmountRaw : opts.tokensRaw,
     });
     if (!quote.ok) {
+      attemptLog.push({ attempt, outcome: "quote_falhou", error: quote.error, minOutLamports: minOut });
       lastError = `quote: ${quote.error}`;
       lastErrorClass = classifyLiveError(quote.error ?? lastError);
       // Quote fail (ex.: sem tokens no sell) — checa saldo se sell
@@ -778,8 +822,65 @@ export async function executeLiveSwap(opts: {
       continue;
     }
 
+    // Piso de lucro mínimo: requote imediato com slippage apertado p/
+    // o threshold cair no piso (o quote genérico de 300bps deixava o
+    // fill degradar abaixo do alvo). Quote fresco que não alcança o
+    // piso não envia — posição fica e o caller reavalia no próximo ciclo.
+    if (minOut) {
+      for (let requote = 0; requote < 2; requote++) {
+        if (quoteMeetsFloor(quote.otherAmountThreshold, minOut) &&
+            (quote.slippageBps ?? appConfig.maxSlippageBps) <=
+              (slippageBpsForFloor(quote.outAmount, minOut) ?? -1)) break;
+        const bps = slippageBpsForFloor(quote.outAmount, minOut);
+        if (bps === null) break;
+        const fresh = await fetchJupiterQuoteFull({
+          side: opts.side,
+          mint: (opts.mint ?? appConfig.mint),
+          notionalUsd: opts.notionalUsd,
+          solPriceUsd: solPriceUsd(),
+          tokenAmountRaw: sellAmountRaw,
+          slippageBps: Math.min(bps, appConfig.maxSlippageBps),
+        });
+        if (!fresh.ok) break;
+        quote = fresh;
+      }
+      if (!quoteMeetsFloor(quote.otherAmountThreshold, minOut)) {
+        const detail =
+          `quote fresco abaixo do piso de lucro: threshold ${quote.otherAmountThreshold} ` +
+          `< piso ${minOut} lamports (out ${quote.outAmount}) — não envia, mantém posição`;
+        attemptLog.push({
+          attempt, outcome: "abaixo_do_piso_sem_envio",
+          quoteOutAmount: quote.outAmount,
+          quoteThreshold: quote.otherAmountThreshold,
+          slippageBps: quote.slippageBps, minOutLamports: minOut,
+          error: detail,
+        });
+        console.log(`[live] abort pré-send attempt=${attempt}/${maxAttempts} side=${opts.side}: ${detail}`);
+        return {
+          ok: false,
+          error: `gate piso lucro: ${detail}`,
+          dryRun,
+          publicKey: userPublicKey,
+          priceImpactPct: quote.priceImpactPct,
+          routeLabel: quote.routeLabel,
+          terminalFailure: false,
+          abortedGate: true,
+          belowFloor: true,
+          attempts: attempt,
+          effectiveTokensRaw: sellAmountRaw,
+          errorClass: "gate",
+          quoteOutAmount: quote.outAmount,
+          quoteThreshold: quote.otherAmountThreshold,
+          quoteSlippageBps: quote.slippageBps,
+          attemptLog,
+        };
+      }
+    }
+
     lastQuoteIn = quote.inAmount;
     lastQuoteOut = quote.outAmount;
+    lastQuoteThreshold = quote.otherAmountThreshold;
+    lastQuoteSlippageBps = quote.slippageBps;
     lastRoute = quote.routeLabel;
     lastImpact = quote.priceImpactPct;
 
@@ -813,6 +914,13 @@ export async function executeLiveSwap(opts: {
         priceImpactPct: quote.priceImpactPct,
       });
       if (!gate.ok) {
+        attemptLog.push({
+          attempt, outcome: "gate_recusou",
+          quoteOutAmount: quote.outAmount,
+          quoteThreshold: quote.otherAmountThreshold,
+          slippageBps: quote.slippageBps, minOutLamports: minOut,
+          error: gate.detail,
+        });
         lastError = `gate margem: ${gate.detail}`;
         lastErrorClass = "gate";
         console.log(
@@ -830,6 +938,10 @@ export async function executeLiveSwap(opts: {
           attempts: attempt,
           effectiveTokensRaw: sellAmountRaw,
           errorClass: "gate",
+          quoteOutAmount: quote.outAmount,
+          quoteThreshold: quote.otherAmountThreshold,
+          quoteSlippageBps: quote.slippageBps,
+          attemptLog,
         };
       }
     }
@@ -861,6 +973,13 @@ export async function executeLiveSwap(opts: {
       priorityLevel,
     });
     if (!built.ok || !built.swapTransactionBase64) {
+      attemptLog.push({
+        attempt, outcome: "build_falhou",
+        quoteOutAmount: quote.outAmount,
+        quoteThreshold: quote.otherAmountThreshold,
+        slippageBps: quote.slippageBps, minOutLamports: minOut,
+        error: built.error ?? "build falhou",
+      });
       lastError = annotateJupiterError(built.error ?? "build falhou");
       lastError = `build: ${lastError}`;
       lastErrorClass = classifyLiveError(built.error ?? lastError);
@@ -903,6 +1022,13 @@ export async function executeLiveSwap(opts: {
     if (sent.signature) lastSig = sent.signature;
 
     if (sent.ok && (sent.dryRun || sent.confirmed)) {
+      attemptLog.push({
+        attempt, outcome: "enviada",
+        quoteOutAmount: quote.outAmount,
+        quoteThreshold: quote.otherAmountThreshold,
+        slippageBps: quote.slippageBps, minOutLamports: minOut,
+        signature: sent.signature,
+      });
       const isDry = !!sent.dryRun || dryRun;
       // Live real: fill pelos deltas da tx (retry de getTransaction).
       // Sem deltas, o fallback era o outAmount do quote — e o preço
@@ -977,12 +1103,25 @@ export async function executeLiveSwap(opts: {
         attempts: attempt,
         effectiveTokensRaw: sellAmountRaw,
         quoteOutAmount: quote.outAmount,
+        quoteThreshold: quote.otherAmountThreshold,
+        quoteSlippageBps: quote.slippageBps,
+        attemptLog,
         actualReceivedRaw: opts.side === "buy" && fillConfirmedOnchain
           ? fill.tokensRaw : undefined,
         fillConfirmedOnchain,
       };
     }
 
+    attemptLog.push({
+      attempt,
+      outcome: sent.signature && !sent.confirmationAmbiguous ? "revertida" : "falhou",
+      quoteOutAmount: quote.outAmount,
+      quoteThreshold: quote.otherAmountThreshold,
+      slippageBps: quote.slippageBps, minOutLamports: minOut,
+      signature: sent.signature,
+      error: sent.error ?? "envio falhou",
+      feeLamports: sent.signature ? knownFeeLamports : undefined,
+    });
     lastError = annotateJupiterError(sent.error ?? "envio falhou");
     lastErrorClass = sent.confirmationAmbiguous
       ? "ambiguous"
@@ -1276,5 +1415,9 @@ export async function executeLiveSwap(opts: {
     attempts: maxAttempts,
     effectiveTokensRaw: sellAmountRaw,
     errorClass: lastErrorClass,
+    quoteOutAmount: lastQuoteOut !== "0" ? lastQuoteOut : undefined,
+    quoteThreshold: lastQuoteThreshold,
+    quoteSlippageBps: lastQuoteSlippageBps,
+    attemptLog,
   };
 }

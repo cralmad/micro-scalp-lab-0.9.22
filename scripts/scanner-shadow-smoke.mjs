@@ -26,6 +26,7 @@ import {
   candlesMatchSpot,
 } from "../src/scanner/shadow-core.ts";
 import { evaluateOpportunity } from "../src/signals/opportunity.ts";
+import { profitFloor, slippageBpsForFloor } from "../src/manual/manual-core.ts";
 
 const now = 1_700_000_000_000;
 const pair = (over = {}) => ({
@@ -359,3 +360,17 @@ assert.ok(Math.abs(ataClosePnlAdjustmentSol({ rentRecoveredSol: 0.004078, rentEs
 assert.ok(Math.abs(ataClosePnlAdjustmentSol({ rentRecoveredSol: 0.002039, rentEstSol: 0.002039, dryRun: false, ataCreatedInCycle: false }) + 0.00001) < 1e-9, "rent antigo fora da meta");
 assert.equal(rentEstSolForMint("xypump", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"), 0.002039, "programa manda sobre sufixo");
 console.log("revisao fluxo-only regressao ok");
+
+// TP automático com piso de lucro no fill (InkLaunch manual 2026-12-20):
+// fluxo TP 2% sobre custo real 0,10 SOL -> alvo líquido 0,102 SOL.
+{
+  const floor = profitFloor({ costBasisSol: 0.1, minProfitPct: 2,
+    feeEstSol: 0.00002, rentRecoverySol: 0.000757 });
+  assert.ok(Math.abs(floor.targetNetSol - 0.102) < 1e-12, "alvo TP fluxo 2%");
+  assert.equal(floor.floorGrossLamports, "101263000", "piso bruto TP");
+  assert.equal(slippageBpsForFloor("101000000", floor.floorGrossLamports), null,
+    "quote abaixo do piso do TP não envia");
+  assert.ok(slippageBpsForFloor("103000000", floor.floorGrossLamports) < 300,
+    "slippage apertado p/ threshold cair no piso");
+  console.log("tp piso lucro regressao ok");
+}

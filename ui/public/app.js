@@ -198,6 +198,7 @@ Automático faria: ${x.counterfactual?(x.counterfactual.wouldEnterAuto?"ENTRARIA
 Externos: ${esc(x.externalBuys??0)} compra(s) · ${esc(x.externalSells??0)} venda(s) · dossiê <span class="mono">${esc(x.dossierId)}</span><br>
 ${x.divergence?.divergencePct!=null?`Divergência pool×executável ${fmt(x.divergence.divergencePct)}% (pool $${fmt(x.divergence.poolPriceUsd,8)} · executável $${fmt(x.divergence.executablePriceUsd,8)}) · idade do preço ${fmt((x.priceDataAgeMs??0)/1000,0)}s<br>`:""}
 ${x.routeAlert?.alert?`<span class="neg">⚠ Alerta de rota: ${esc((x.routeAlert.reasons||[]).join(", "))} — não bloqueia sua ordem, confira antes de recomprar.</span><br>`:""}
+${x.sellWaitingFloor?`<span class="neg">⏳ Venda por lucro aguardando piso: alvo líquido ≥ ${fmt(x.sellWaitingFloor.targetNetSol,6)} SOL · quote fresco ${fmt(x.sellWaitingFloor.lastQuoteNetSol,6)} SOL — posição mantida, nada enviado abaixo do lucro mínimo.</span><br>`:""}
 ${x.dataDegradation?.candlesDegraded?`<span class="neg">⚠ Dados degradados: ${esc(x.dataDegradation.cause||"candles insuficientes")} — features cegas, gatilhos de quote ativos.</span><br>`:""}
 <span class="mono">${esc(x.mint)}</span>
 ${x.lastError?`<br><span class="neg">${esc(x.lastError)}</span>`:""}
