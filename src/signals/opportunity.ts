@@ -226,8 +226,13 @@ export function evaluateOpportunity(
       (profNow === "frenetico" && vol10 >= cfg.minVol10Usd &&
       amplitudePct >= 6 && (trend15Pct ?? 0) > 20 && trend5Pct > 0 &&
       efficiency3 >= 0.3);
+    // Oscilante com trend5 a favor: dip 5% basta (tiro7: micro-dip
+    // 12% bloqueou 40/41 verdicts; dip de 12% em oscilante vivo é
+    // colapso, não entrada — padrão Adriano realiza 1-2,5% rápido).
     const minDip = momentumVivo ? 2
-      : profNow === "frenetico" ? Math.min(cfg.minMicroDipPct, 6) : cfg.minMicroDipPct;
+      : profNow === "frenetico" ? Math.min(cfg.minMicroDipPct, 6)
+      : profNow === "oscilante" && trend5Pct >= 0 ? 5
+      : cfg.minMicroDipPct;
     if (microDip3Pct < minDip)
       fails.push(
         `micro-dip3 ${microDip3Pct.toFixed(1)}% < ${minDip}% (chasing topo local, perfil ${profNow})`
@@ -239,6 +244,8 @@ export function evaluateOpportunity(
     const maxPos = momentumVivo ? 0.9
       : profNow === "frenetico" && (trend15Pct ?? 0) > 20
         ? Math.max(cfg.maxPosInRange, 0.8)
+      : profNow === "oscilante" && trend5Pct >= 0
+        ? Math.max(cfg.maxPosInRange, 0.75)
         : cfg.maxPosInRange;
     if (posInRange > maxPos)
       fails.push(
