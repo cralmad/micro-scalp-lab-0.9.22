@@ -398,8 +398,55 @@ export async function runScannerShadow(
                 notionalUsd: slot.risk.lotSol * solPx, tokensRaw: slot.tokensRaw,
                 reason: `scanner_slot_${reason}`,
               });
+              // Varredura de resíduo: saldo além do baseline pré-compra
+              // após a venda total é sobra do fill (recebido > registrado)
+              // — vende antes do close da ATA, nunca deixa em silêncio.
+              // Baseline protege tokens pré-existentes do dono.
+              let sweepNetSol = 0;
+              if (sell.ok && !sell.dryRun && slot.balBeforeRaw != null &&
+                  validTokensRaw(slot.tokensRaw)) {
+                const baseline = BigInt(slot.balBeforeRaw);
+                const heldRaw = BigInt(slot.tokensRaw!);
+                const bal = await walletMintBalanceRaw(slot.mint);
+                const excess = bal !== null && bal > baseline
+                  ? bal - baseline : 0n;
+                if (excess > 0n && excess * 1000n > heldRaw) {
+                  journal("residuo_pos_venda_detectado", {
+                    symbol: slot.symbol, mint: slot.mint,
+                    residualRaw: excess.toString(), heldRaw: heldRaw.toString(),
+                  });
+                  const sw = await executeLiveSwap({
+                    mint: slot.mint, side: "sell",
+                    midUsd: price ?? slot.entryPriceUsd,
+                    notionalUsd: slot.risk.lotSol * solPx,
+                    tokensRaw: excess.toString(),
+                    reason: "scanner_varredura_residuo",
+                  }).catch((err) => ({ ok: false, error: String(err) } as const));
+                  if (sw.ok && sw.fill?.costSol != null) {
+                    sweepNetSol = sw.fill.costSol;
+                    journal("varredura_residuo", {
+                      symbol: slot.symbol, mint: slot.mint,
+                      tokensRaw: excess.toString(), netSol: sweepNetSol,
+                      signature: sw.signature,
+                    });
+                  } else {
+                    quarantinedMints.add(slot.mint);
+                    journal("residuo_nao_varrido_ALARME", {
+                      symbol: slot.symbol, mint: slot.mint,
+                      residualRaw: excess.toString(),
+                      error: sw.error ?? "varredura falhou",
+                    });
+                    console.error(`[shadow] ALARME resíduo não varrido ${slot.symbol} ${slot.mint} ${excess} raw — vender manualmente`);
+                  }
+                } else if (excess > 0n) {
+                  journal("residuo_pos_venda_poeira", {
+                    symbol: slot.symbol, mint: slot.mint,
+                    residualRaw: excess.toString(), heldRaw: heldRaw.toString(),
+                  });
+                }
+              }
               const pnlRealSol = sell.ok && slot.buyCostSol != null && sell.fill?.costSol != null
-                ? sell.fill.costSol - slot.buyCostSol : null;
+                ? sell.fill.costSol + sweepNetSol - slot.buyCostSol : null;
               if (pnlRealSol != null) {
                 // Estimativa -> real/quote: dry-run também corrige, senão
                 // PnL sim diverge do quote (dry-run revisão: sim −0,076
@@ -1422,16 +1469,26 @@ export async function runScannerShadow(
       // válido, o amount da venda sai do delta on-chain, nunca do saldo inteiro.
       balBeforeRaw = buy.balBeforeRaw;
       liveTokensRaw = validTokensRaw(buy.fill?.tokensRaw);
-      if (buy.ok && !liveTokensRaw && !buy.dryRun) {
-        liveTokensRaw = await resolveTokensRaw(token.mint, balBeforeRaw);
-        journal(liveTokensRaw ? "live_tokens_raw_resolvido" : "live_tokens_raw_irresolvivel", {
-          symbol: token.symbol, mint: token.mint, tokensRaw: liveTokensRaw,
+      // Posição = recebido real (delta ATA), não o quote: fill sem
+      // confirmação on-chain resolve pelo delta antes de abrir o slot
+      // (sobra FROGBOY manual 2026-12-20, mesmo executor).
+      if (buy.ok && !buy.dryRun &&
+          (!liveTokensRaw || buy.fillConfirmedOnchain === false)) {
+        const resolved = await resolveTokensRaw(token.mint, balBeforeRaw);
+        journal(resolved ? "live_tokens_raw_resolvido" : "live_tokens_raw_irresolvivel", {
+          symbol: token.symbol, mint: token.mint, tokensRaw: resolved,
+          quoteOutAmount: buy.quoteOutAmount,
+          fillConfirmedOnchain: buy.fillConfirmedOnchain ?? null,
         });
+        if (resolved) liveTokensRaw = resolved;
       }
       journal(buy.ok ? "live_buy" : "live_buy_failed", {
         symbol: token.symbol, mint: token.mint, lotSol: risk.lotSol,
         signature: buy.signature, dryRun: buy.dryRun, error: buy.error,
         tokensRaw: liveTokensRaw ?? buy.fill?.tokensRaw,
+        quoteOutAmount: buy.quoteOutAmount,
+        actualReceivedRaw: buy.actualReceivedRaw,
+        fillConfirmedOnchain: buy.fillConfirmedOnchain ?? null,
       });
       if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return; }
       buyCostSol = buy.fill?.costSol;
@@ -1492,8 +1549,41 @@ export async function runScannerShadow(
           }
           const sell = await executeLiveSwap({ mint: token.mint, side: "sell", midUsd: entryPriceUsd,
             notionalUsd: risk.lotSol * solPx, tokensRaw: raw, reason: "scanner_entrada_descartada" });
+          // Varredura de resíduo além do baseline, igual à venda de slot.
+          let sweepNetSol = 0;
+          if (sell.ok && !sell.dryRun && balBeforeRaw != null) {
+            const baseline = BigInt(balBeforeRaw);
+            const bal = await walletMintBalanceRaw(token.mint);
+            const excess = bal !== null && bal > baseline ? bal - baseline : 0n;
+            if (excess > 0n && excess * 1000n > BigInt(raw)) {
+              journal("residuo_pos_venda_detectado", {
+                symbol: token.symbol, mint: token.mint,
+                residualRaw: excess.toString(), heldRaw: raw,
+                reason: "entrada_descartada",
+              });
+              const sw = await executeLiveSwap({ mint: token.mint, side: "sell",
+                midUsd: entryPriceUsd, notionalUsd: risk.lotSol * solPx,
+                tokensRaw: excess.toString(), reason: "scanner_varredura_residuo" })
+                .catch((err) => ({ ok: false, error: String(err) } as const));
+              if (sw.ok && sw.fill?.costSol != null) {
+                sweepNetSol = sw.fill.costSol;
+                journal("varredura_residuo", {
+                  symbol: token.symbol, mint: token.mint,
+                  tokensRaw: excess.toString(), netSol: sweepNetSol,
+                  signature: sw.signature,
+                });
+              } else {
+                quarantinedMints.add(token.mint);
+                journal("residuo_nao_varrido_ALARME", {
+                  symbol: token.symbol, mint: token.mint,
+                  residualRaw: excess.toString(),
+                  error: sw.error ?? "varredura falhou",
+                });
+              }
+            }
+          }
           const pnlRealSol = sell.ok && !sell.dryRun && buyCostSol != null && sell.fill?.costSol != null
-            ? sell.fill.costSol - buyCostSol : null;
+            ? sell.fill.costSol + sweepNetSol - buyCostSol : null;
           if (pnlRealSol != null) {
             summary.slotPnlSimSol += pnlRealSol;
             summary.slotPnlMetaSol += pnlRealSol;

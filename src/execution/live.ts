@@ -87,6 +87,21 @@ export interface LiveExecResult {
   balBeforeRaw?: string;
   /** ATA do mint já existia antes da compra (rent não é custo novo). */
   ataExistedBefore?: boolean;
+  /** outAmount do quote executado (buy: tokens prometidos; sell: lamports). */
+  quoteOutAmount?: string;
+  /**
+   * Buy live: tokens REALMENTE recebidos (delta da ATA / deltas da tx),
+   * não o outAmount do quote — preço mexe entre quote e confirmação e
+   * registrar o quote deixava sobra na carteira (FROGBOY 2026-12-20:
+   * quote 5.701.826.572 vs recebido 5.759.299.099, sobra de 1,008%).
+   */
+  actualReceivedRaw?: string;
+  /**
+   * Fill confirmado on-chain (deltas da tx ou delta de saldo da ATA).
+   * false = tokensRaw é o quote, posição NÃO confirmada: caller deve
+   * reconciliar pelo saldo antes de vender como se fosse exata.
+   */
+  fillConfirmedOnchain?: boolean;
   /** Classe de erro p/ recovery distinta no caller (L1 cooldown / circuit). */
   errorClass?: LiveErrorClass;
 }
@@ -344,7 +359,7 @@ function buildFill(opts: {
 /** buildFill buscando deltas reais da sig (best effort) p/ caminhos inferidos. */
 async function buildFillWithDeltas(
   opts: Parameters<typeof buildFill>[0] & { ownerBase58: string; mint?: string }
-): Promise<PaperFill> {
+): Promise<{ fill: PaperFill; deltas: TxDeltas | null }> {
   let deltas: TxDeltas | null = opts.deltas ?? null;
   if (!deltas && opts.signature && !opts.dryRun) {
     // Retry: getTransaction logo após confirm costuma voltar null e o
@@ -364,7 +379,20 @@ async function buildFillWithDeltas(
       }
     }
   }
-  return buildFill({ ...opts, deltas });
+  return { fill: buildFill({ ...opts, deltas }), deltas };
+}
+
+/** Reescreve quantidade/preço do fill com o amount real on-chain. */
+function adjustFillTokens(fill: PaperFill, actualRaw: bigint): PaperFill {
+  const tokens = Number(actualRaw) / 10 ** decimals();
+  return {
+    ...fill,
+    tokensRaw: actualRaw.toString(),
+    tokens,
+    fillUsd: tokens > 0 && fill.costSol != null
+      ? (Math.abs(fill.costSol) * solPriceUsd()) / tokens
+      : fill.fillUsd,
+  };
 }
 
 /**
@@ -875,19 +903,62 @@ export async function executeLiveSwap(opts: {
     if (sent.signature) lastSig = sent.signature;
 
     if (sent.ok && (sent.dryRun || sent.confirmed)) {
-      const fill = buildFill({
-        side: opts.side,
-        midUsd: opts.midUsd,
-        notionalUsd: opts.notionalUsd,
-        tokensRaw: opts.side === "sell" ? sellAmountRaw : opts.tokensRaw,
-        reason: opts.reason,
-        quoteIn: quote.inAmount,
-        quoteOut: quote.outAmount,
-        signature: sent.signature,
-        dryRun: !!sent.dryRun || dryRun,
-        deltas: sent.deltas ?? null,
-        knownFeeLamports,
-      });
+      const isDry = !!sent.dryRun || dryRun;
+      // Live real: fill pelos deltas da tx (retry de getTransaction).
+      // Sem deltas, o fallback era o outAmount do quote — e o preço
+      // mexe entre quote e confirmação: registrar o quote deixava
+      // sobra de tokens na carteira e rent preso (FROGBOY live
+      // 2026-12-20, +1,008% recebido a mais que o quote).
+      const { fill: rawFill, deltas } = isDry
+        ? {
+            fill: buildFill({
+              side: opts.side, midUsd: opts.midUsd,
+              notionalUsd: opts.notionalUsd,
+              tokensRaw: opts.side === "sell" ? sellAmountRaw : opts.tokensRaw,
+              reason: opts.reason, quoteIn: quote.inAmount,
+              quoteOut: quote.outAmount, signature: sent.signature,
+              dryRun: true, deltas: null, knownFeeLamports,
+            }),
+            deltas: null,
+          }
+        : await buildFillWithDeltas({
+            mint: opts.mint, ownerBase58: userPublicKey,
+            side: opts.side, midUsd: opts.midUsd,
+            notionalUsd: opts.notionalUsd,
+            tokensRaw: opts.side === "sell" ? sellAmountRaw : opts.tokensRaw,
+            reason: opts.reason, quoteIn: quote.inAmount,
+            quoteOut: quote.outAmount, signature: sent.signature,
+            dryRun: false, deltas: sent.deltas ?? null, knownFeeLamports,
+          });
+      let fill = rawFill;
+      let fillConfirmedOnchain = isDry
+        ? undefined
+        : !!(deltas && deltas.tokenDeltaRaw !== 0n);
+      // Sem deltas da tx: delta real da ATA (saldo pós − pré) com retry
+      // curto. Só assim a posição é o que entrou, não o que o quote
+      // prometeu. Falhando tudo, fillConfirmedOnchain=false e o caller
+      // reconcilia pelo saldo (nunca vender o quote como se fosse exato).
+      if (!isDry && !fillConfirmedOnchain && balBefore !== null) {
+        for (let i = 1; i <= 3 && !fillConfirmedOnchain; i++) {
+          if (i > 1) await sleep(750 * i);
+          try {
+            const balAfter = await getMintBalanceRaw(
+              heliusConnection(), userPublicKey, (opts.mint ?? appConfig.mint)
+            );
+            const delta = opts.side === "buy"
+              ? balAfter - balBefore
+              : balBefore - balAfter;
+            if (delta > 0n) {
+              fill = adjustFillTokens(fill, delta);
+              fillConfirmedOnchain = true;
+              console.log(
+                `[live] ${opts.side} fill pelo delta da ATA: ${delta} raw ` +
+                `(quote out=${quote.outAmount}, sem deltas da tx)`
+              );
+            }
+          } catch { /* retry */ }
+        }
+      }
       if (sent.signature) {
         console.log(
           `[live] ${opts.side} confirmada sig=${sent.signature} attempt=${attempt}`
@@ -898,13 +969,17 @@ export async function executeLiveSwap(opts: {
         balBeforeRaw: balBefore?.toString(),
             ataExistedBefore,
         fill,
-        dryRun: !!sent.dryRun || dryRun,
+        dryRun: isDry,
         signature: sent.signature,
         publicKey: sent.publicKey ?? userPublicKey,
         routeLabel: quote.routeLabel,
         priceImpactPct: quote.priceImpactPct,
         attempts: attempt,
         effectiveTokensRaw: sellAmountRaw,
+        quoteOutAmount: quote.outAmount,
+        actualReceivedRaw: opts.side === "buy" && fillConfirmedOnchain
+          ? fill.tokensRaw : undefined,
+        fillConfirmedOnchain,
       };
     }
 
@@ -930,7 +1005,7 @@ export async function executeLiveSwap(opts: {
         );
 
         if (opts.side === "sell" && resolved.resolved === "sold") {
-          const fill = await buildFillWithDeltas({
+          const { fill } = await buildFillWithDeltas({
             mint: opts.mint,
             side: opts.side,
             midUsd: opts.midUsd,
@@ -978,7 +1053,7 @@ export async function executeLiveSwap(opts: {
           ) {
             outRaw = resolved.balAfter.toString();
           }
-          const fill = await buildFillWithDeltas({
+          const { fill } = await buildFillWithDeltas({
             mint: opts.mint,
             side: opts.side,
             midUsd: opts.midUsd,
@@ -1144,7 +1219,7 @@ export async function executeLiveSwap(opts: {
         ) {
           outRaw = (late.balAfter - balBefore).toString();
         }
-        const fill = await buildFillWithDeltas({
+        const { fill } = await buildFillWithDeltas({
             mint: opts.mint,
           ownerBase58: userPublicKey,
           side: opts.side,

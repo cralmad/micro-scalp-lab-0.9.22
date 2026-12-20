@@ -147,3 +147,28 @@ monitorado, fill só 0,56% abaixo do anterior; venda com preço implícito
   `degradacao_dados_candles` e campo `dataDegradation` no state/UI, sem
   derrubar posição nem os gatilhos de quote; recuperação gera
   `dados_candles_recuperados`.
+
+Correção pós-primeiro live real (FROGBOY 2026-12-20: recebido on-chain
+5.759.299.099 raw vs quote 5.701.826.572, +1,008%; a feature vendeu o
+valor do quote e sobraram 57,47 tokens + rent preso):
+
+- **Posição pelo delta real da ATA**: fill de compra live registra
+  `quoteOutAmount`, `actualReceivedRaw` e a diferença %; a quantidade da
+  posição é o recebido real (deltas da tx ou saldo pós−pré com retry),
+  nunca o outAmount do quote. Custo total inalterado, preço médio
+  recalculado pela quantidade real.
+- Leitura pós-fill falhando: posição fica pelo quote com
+  `posicao_nao_confirmada_onchain` (evento + state/UI) e o próximo poll
+  de saldo reconcilia a diferença como `ajuste_fill_reconciliado` — não
+  vira `external_buy` fantasma. Diferença absurda (>50%) segue para
+  classificação externa.
+- **Varredura de resíduo**: após venda total live, saldo além do
+  baseline pré-oportunidade acima de poeira (>0,1% da posição e
+  >~0,00005 SOL) é vendido antes do close da ATA
+  (`residuo_pos_venda_detectado`/`varredura_residuo`, líquido no
+  resultado). Poeira é registrada; resíduo não varrido gera
+  `residuo_nao_varrido_alerta` + campo no resultado — dossiê nunca fecha
+  com sobra relevante em silêncio. Rent só conta com close confirmado.
+- Mesmo princípio no automático live (executor compartilhado + varredura
+  na venda de slot e de entrada descartada, baseline pré-compra protege
+  tokens pré-existentes do dono), sem mudar estratégia/gates.

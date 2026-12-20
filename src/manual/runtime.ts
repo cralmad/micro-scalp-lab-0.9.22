@@ -55,6 +55,12 @@ export interface SwapResult {
   priceImpactPct?: number;
   ataExistedBefore?: boolean;
   balBeforeRaw?: string;
+  /** outAmount do quote executado (buy: tokens prometidos). */
+  quoteOutAmount?: string;
+  /** Buy live: tokens realmente recebidos (delta ATA/deltas da tx). */
+  actualReceivedRaw?: string;
+  /** false = tokensRaw é o quote, posição a reconciliar pelo saldo. */
+  fillConfirmedOnchain?: boolean;
 }
 
 export interface ManualDeps {
@@ -137,6 +143,9 @@ async function defaultExecuteSwap(
     feeLamports: r.fill?.networkFeeLamports,
     routeLabel: r.routeLabel, priceImpactPct: r.priceImpactPct,
     ataExistedBefore: r.ataExistedBefore, balBeforeRaw: r.balBeforeRaw,
+    quoteOutAmount: r.quoteOutAmount,
+    actualReceivedRaw: r.actualReceivedRaw,
+    fillConfirmedOnchain: r.fillConfirmedOnchain,
   };
 }
 
@@ -209,6 +218,21 @@ interface Slot {
   } | null;
   lastRiskMaterial?: Record<string, unknown> | null;
   riskRefreshInFlight?: boolean;
+  /**
+   * Compra live sem confirmação on-chain da quantidade (deltas e leitura
+   * de saldo falharam): posição está pelo quote e o próximo poll de
+   * saldo reconcilia a diferença como ajuste de fill, não external_buy.
+   */
+  pendingFillReconcile?: {
+    kind: string; quoteOutAmount: string | null; recordedRaw: string;
+    walletBeforeRaw: string | null; signature: string | null; atMs: number;
+  } | null;
+  positionUnconfirmedOnchain?: boolean;
+  /** Resíduo pós-venda não varrido (alarme): fica na carteira do dono. */
+  lastResidual?: {
+    residualRaw: string; sweptRaw: string; sweepNetSol: number;
+    verified: boolean; atMs: number; detail: string;
+  } | null;
 }
 
 interface CommandAck {
@@ -439,6 +463,9 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       divergence: s.lastDivergence,
       routeAlert: s.lastRouteAlert,
       dataDegradation: s.dataDegradation,
+      positionUnconfirmedOnchain: !!s.positionUnconfirmedOnchain,
+      pendingFillReconcile: s.pendingFillReconcile ?? null,
+      lastResidual: s.lastResidual ?? null,
       priceDataAgeMs: s.priceChangedAtMs ? now - s.priceChangedAtMs : null,
     };
   }
@@ -689,7 +716,46 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       persist(); writeState(true);
       return { ok: false, error: s.lastError };
     }
-    const tokensRaw = BigInt(r.tokensRaw);
+    // Posição = delta real da ATA, nunca o outAmount do quote: o preço
+    // mexe entre quote e confirmação (FROGBOY live 2026-12-20: quote
+    // 5.701.826.572, recebido 5.759.299.099, sobra de 57,47 tokens e
+    // rent preso). Executor já entrega actualReceivedRaw (deltas da tx
+    // ou saldo); sem ele, lê o saldo aqui com retry curto.
+    let tokensRaw = BigInt(r.tokensRaw);
+    let actualReceivedRaw: bigint | null = null;
+    let walletAfter: bigint | null = null;
+    let fillConfirmedOnchain: boolean | null = null;
+    if (opts.mode === "live" && !r.dryRun) {
+      const baseline = walletBefore ??
+        (r.balBeforeRaw != null ? BigInt(r.balBeforeRaw) : null);
+      if (r.actualReceivedRaw && BigInt(r.actualReceivedRaw) > 0n) {
+        actualReceivedRaw = BigInt(r.actualReceivedRaw);
+      } else if (watchWallet && baseline !== null) {
+        for (let i = 1; i <= 3 && actualReceivedRaw === null; i++) {
+          if (i > 1) await sleep(retrySleepMs);
+          walletAfter = await deps.walletBalanceRaw(watchWallet, s.mint).catch(() => null);
+          if (walletAfter !== null && walletAfter > baseline)
+            actualReceivedRaw = walletAfter - baseline;
+        }
+      }
+      if (actualReceivedRaw !== null && actualReceivedRaw > 0n) {
+        tokensRaw = actualReceivedRaw;
+        fillConfirmedOnchain = true;
+        s.positionUnconfirmedOnchain = false;
+        s.pendingFillReconcile = null;
+      } else {
+        // Leitura pós-fill falhou: mantém o quote, marca não confirmado
+        // e o próximo poll de saldo reconcilia (checkExternal).
+        fillConfirmedOnchain = false;
+        s.positionUnconfirmedOnchain = true;
+        s.pendingFillReconcile = {
+          kind, quoteOutAmount: r.quoteOutAmount ?? quote?.outAmount ?? null,
+          recordedRaw: tokensRaw.toString(),
+          walletBeforeRaw: baseline?.toString() ?? null,
+          signature: r.signature ?? null, atMs: Date.now(),
+        };
+      }
+    }
     const tokensUi = Number(tokensRaw) / 10 ** s.decimals;
     const fillPriceUsd = tokensUi > 0 ? (sol * solPriceUsd) / tokensUi : s.lastPriceUsd;
     if (s.ataExistedBefore !== true && s.rentPaidInCycleSol === 0)
@@ -712,18 +778,34 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     // Carteira esperada: live real lê o saldo pós-fill; paper/dry o fill é
     // simulado e a carteira vigiada só muda com trade externo.
     if (opts.mode === "live" && watchWallet) {
-      const bal = await deps.walletBalanceRaw(watchWallet, s.mint).catch(() => null);
-      if (bal != null) s.walletExpectedRaw = bal.toString();
+      if (s.pendingFillReconcile?.walletBeforeRaw != null) {
+        // Fill não confirmado: esperado = baseline + quote registrado,
+        // mesmo se uma leitura tardia já enxerga o saldo real — a
+        // diferença no próximo poll é o ajuste do fill.
+        s.walletExpectedRaw = (BigInt(s.pendingFillReconcile.walletBeforeRaw) + tokensRaw).toString();
+      } else {
+        const bal = walletAfter ??
+          await deps.walletBalanceRaw(watchWallet, s.mint).catch(() => null);
+        if (bal != null) {
+          s.walletExpectedRaw = bal.toString();
+          walletAfter = bal;
+        }
+      }
       s.resetSigBaseline = true;
     }
-    const quoteOut = quote?.outAmount ? BigInt(quote.outAmount) : null;
+    const quoteOutStr = r.quoteOutAmount ?? quote?.outAmount ?? null;
+    const quoteOut = quoteOutStr ? BigInt(quoteOutStr) : null;
     d.event("fill_compra", {
-      kind, sol, costSol: r.costSol, tokensRaw: r.tokensRaw, fillPriceUsd,
+      kind, sol, costSol: r.costSol, tokensRaw: tokensRaw.toString(), fillPriceUsd,
       signature: r.signature ?? null, dryRun: r.dryRun,
       route: r.routeLabel ?? quote?.routeLabel ?? null,
       priceImpactPct: r.priceImpactPct ?? quote?.priceImpactPct ?? null,
       feeLamports: r.feeLamports ?? null,
-      quoteOutAmount: quote?.outAmount ?? null,
+      quoteOutAmount: quoteOutStr,
+      actualReceivedRaw: actualReceivedRaw?.toString() ?? null,
+      fillConfirmedOnchain,
+      walletBalBeforeRaw: walletBefore?.toString() ?? r.balBeforeRaw ?? null,
+      walletBalAfterRaw: walletAfter?.toString() ?? null,
       quoteThreshold: quote?.otherAmountThreshold ?? null,
       slippageVsQuotePct: quoteOut && quoteOut > 0n
         ? (Number(tokensRaw) / Number(quoteOut) - 1) * 100 : null,
@@ -732,6 +814,15 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       routePools: enrichRoutePools(s, quote), routeAlert: route,
       positionAfter: s.position, rebuyAutoRemaining: s.rebuyAutoRemaining,
     });
+    if (fillConfirmedOnchain === false) {
+      d.event("posicao_nao_confirmada_onchain", {
+        kind, recordedRaw: tokensRaw.toString(),
+        quoteOutAmount: quoteOutStr, signature: r.signature ?? null,
+        note: "deltas da tx e leitura de saldo pós-fill falharam; posição pelo quote, próximo poll de saldo reconcilia a diferença como ajuste de fill",
+      });
+      uiEvent("posicao_nao_confirmada_onchain", s,
+        "quantidade pelo quote, reconciliando pelo saldo");
+    }
     transactions.push({
       ts: new Date().toISOString(), symbol: s.symbol, mint: s.mint,
       type: "COMPRA", lotSol: sol, priceUsd: fillPriceUsd, pnlPct: null,
@@ -777,6 +868,105 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         const basisBefore = s.position.costBasisSol;
         const applied = applySell(s.position, { tokensRaw: held, netSol: r.costSol });
         s.position = applied.position;
+        // Varredura de resíduo (live): se a ATA ainda tem tokens além
+        // do baseline pré-oportunidade (fill recebido a mais que o
+        // registrado, etc.), vende o resíduo antes de fechar a ATA —
+        // nunca fechar dossiê com sobra relevante em silêncio
+        // (FROGBOY 2026-12-20: 57,47 tokens + rent presos).
+        let sweepNetSol = 0;
+        let sweptRaw = 0n;
+        let residualRaw = 0n;
+        let residualVerified = opts.mode !== "live";
+        if (opts.mode === "live" && watchWallet) {
+          const baseline = s.walletExpectedRaw != null
+            ? (BigInt(s.walletExpectedRaw) > held
+              ? BigInt(s.walletExpectedRaw) - held : 0n)
+            : null;
+          let bal: bigint | null = null;
+          for (let i = 1; i <= 3 && bal === null; i++) {
+            if (i > 1) await sleep(retrySleepMs);
+            bal = await deps.walletBalanceRaw(watchWallet, s.mint).catch(() => null);
+          }
+          if (bal === null || baseline === null) {
+            d.event("residuo_pos_venda_nao_verificado", {
+              balanceRaw: bal?.toString() ?? null,
+              baselineRaw: baseline?.toString() ?? null,
+              note: "sem leitura de saldo/baseline: close de ATA só conta rent se confirmado",
+            });
+          } else {
+            residualVerified = true;
+            let excess = bal > baseline ? bal - baseline : 0n;
+            const estValueSol = s.lastPriceUsd && solPriceUsd
+              ? (Number(excess) / 10 ** s.decimals) * s.lastPriceUsd / solPriceUsd
+              : null;
+            const isDust = excess === 0n || excess * 1000n <= held ||
+              (estValueSol != null && estValueSol <= 0.00005);
+            if (excess > 0n && isDust) {
+              residualRaw = excess;
+              d.event("residuo_pos_venda_poeira", {
+                residualRaw: excess.toString(), heldRaw: held.toString(),
+                estValueSol,
+                note: "resíduo-poeira (≤0,1% da posição ou ≤0,00005 SOL): registrado, sem varredura",
+              });
+            } else if (excess > 0n) {
+              d.event("residuo_pos_venda_detectado", {
+                residualRaw: excess.toString(), heldRaw: held.toString(),
+                baselineRaw: baseline.toString(), balanceRaw: bal.toString(),
+                estValueSol,
+                note: "saldo além do baseline após venda total: varrendo antes do close da ATA",
+              });
+              uiEvent("residuo_pos_venda_detectado", s,
+                `${excess} raw além do baseline, varrendo`);
+              for (let i = 1; i <= 2 && excess > 0n; i++) {
+                const sw = await serializedSwap(
+                  s, "sell", undefined, excess, "manual_varredura_residuo");
+                if (sw.ok && sw.costSol != null) {
+                  if (sw.signature) s.ownSignatures.push(sw.signature);
+                  sweepNetSol += sw.costSol;
+                  sweptRaw += excess;
+                  d.event("varredura_residuo", {
+                    attempt: i, tokensRaw: excess.toString(),
+                    netSol: sw.costSol, signature: sw.signature ?? null,
+                  });
+                  const bal2 = await deps.walletBalanceRaw(watchWallet, s.mint)
+                    .catch(() => null);
+                  excess = bal2 !== null && bal2 > baseline
+                    ? bal2 - baseline : 0n;
+                  if (excess > 0n && excess * 1000n <= held) {
+                    residualRaw = excess;
+                    excess = 0n;
+                  }
+                } else {
+                  d.event("varredura_residuo_falhou", {
+                    attempt: i, tokensRaw: excess.toString(),
+                    error: sw.error ?? "venda do resíduo falhou",
+                  });
+                  if (i < 2) await sleep(retrySleepMs);
+                }
+              }
+              if (excess > 0n) residualRaw = excess;
+            }
+            if (sweepNetSol !== 0) {
+              s.position = {
+                ...s.position,
+                totalSellNetSol: s.position.totalSellNetSol + sweepNetSol,
+                realizedPnlSol: s.position.realizedPnlSol + sweepNetSol,
+                sells: s.position.sells + 1,
+              };
+            }
+            if (residualRaw > 0n && residualRaw * 1000n > held) {
+              s.lastResidual = {
+                residualRaw: residualRaw.toString(),
+                sweptRaw: sweptRaw.toString(), sweepNetSol,
+                verified: residualVerified, atMs: Date.now(),
+                detail: "resíduo relevante não varrido permanece na carteira; apenas-vender resolve",
+              };
+              d.event("residuo_nao_varrido_alerta", { ...s.lastResidual });
+              uiEvent("residuo_nao_varrido_alerta", s,
+                `${residualRaw} raw ficaram na carteira`);
+            }
+          }
+        }
         // Close ATA: recupera rent pago neste ciclo; rent antigo (ATA
         // pré-existente) não é lucro da oportunidade.
         let ataAdjustmentSol = 0;
@@ -814,6 +1004,8 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           quoteOutAmount: quote?.outAmount ?? null,
           quoteThreshold: quote?.otherAmountThreshold ?? null,
           basisBeforeSol: basisBefore, ata: ataInfo, ataAdjustmentSol,
+          sweepNetSol, sweptRaw: sweptRaw.toString(),
+          residualRaw: residualRaw.toString(), residualVerified,
           executablePriceUsd: execSellPriceUsd, divergence: sellDivergence,
           routePools: enrichRoutePools(s, quote), routeAlert: sellRoute,
         });
@@ -828,6 +1020,8 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
           buys: s.position.buys, sells: s.position.sells,
           externalBuys: s.externalBuys, externalSells: s.externalSells,
           basisUnknown: s.position.basisUnknown, basisSource: s.basisSource,
+          sweepNetSol, sweptRaw: sweptRaw.toString(),
+          residualRaw: residualRaw.toString(), residualVerified,
           exposedMs, ...excursion,
           samplesCount: samples.length,
         };
@@ -847,7 +1041,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         });
         transactions.push({
           ts: new Date().toISOString(), symbol: s.symbol, mint: s.mint,
-          type: "VENDA", lotSol: r.costSol, priceUsd: s.lastPriceUsd,
+          type: "VENDA", lotSol: r.costSol + sweepNetSol, priceUsd: s.lastPriceUsd,
           pnlPct: finalPnlPct, pnlSol: resultSol, reason,
           signature: r.signature ?? null, dryRun: r.dryRun, dossierId: s.id,
         });
@@ -1173,6 +1367,52 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
 
   async function checkExternal(s: Slot) {
     if (!watchWallet || s.busy) return;
+    // Fill live não confirmado: a diferença saldo × esperado é ajuste
+    // da quantidade recebida (quote × real), não trade externo. Custo
+    // total não muda; preço médio recalcula pela quantidade real.
+    if (s.pendingFillReconcile) {
+      const bal = await deps.walletBalanceRaw(watchWallet, s.mint).catch(() => null);
+      if (bal == null || s.walletExpectedRaw == null) return;
+      const expected = BigInt(s.walletExpectedRaw);
+      const diff = bal - expected;
+      const recorded = BigInt(s.pendingFillReconcile.recordedRaw);
+      // Diferença absurda (>50% do registrado) não é slippage de fill:
+      // deixa o fluxo externo classificar, sem esconder trade do dono.
+      if (diff !== 0n && (diff > recorded / 2n || diff < -recorded / 2n)) {
+        dossierOf(s).event("reconciliacao_fill_diferenca_absurda", {
+          diffRaw: diff.toString(), recordedRaw: recorded.toString(),
+          note: "diferença grande demais p/ ajuste de fill; seguindo p/ classificação externa",
+        });
+        s.pendingFillReconcile = null;
+        s.positionUnconfirmedOnchain = false;
+      } else {
+        const heldNow = BigInt(s.position.tokensRaw);
+        const adjusted = heldNow + diff > 0n ? heldNow + diff : 0n;
+        s.position = { ...s.position, tokensRaw: adjusted.toString() };
+        if (adjusted > 0n && solPriceUsd && s.position.costBasisSol > 0) {
+          const tokensUi = Number(adjusted) / 10 ** s.decimals;
+          if (tokensUi > 0)
+            s.position.lastBuyPriceUsd =
+              (s.position.costBasisSol * solPriceUsd) / tokensUi;
+        }
+        dossierOf(s).event("ajuste_fill_reconciliado", {
+          diffRaw: diff.toString(), recordedRaw: recorded.toString(),
+          actualReceivedRaw: (recorded + diff).toString(),
+          quoteOutAmount: s.pendingFillReconcile.quoteOutAmount,
+          signature: s.pendingFillReconcile.signature,
+          positionAfter: s.position,
+          note: "quantidade real recebida reconciliada pelo saldo da ATA; custo total inalterado",
+        });
+        uiEvent("ajuste_fill_reconciliado", s,
+          `diferença ${diff} raw vs quote`);
+        s.pendingFillReconcile = null;
+        s.positionUnconfirmedOnchain = false;
+        s.walletExpectedRaw = bal.toString();
+        s.resetSigBaseline = true;
+        syncDossier(s); persist(); writeState(true);
+        return;
+      }
+    }
     const now = Date.now();
     // Assinaturas novas: pega buy+sell entre polls que o saldo esconderia.
     if (now - s.lastSigPollAtMs >= Math.min(15_000, pollMs * 3))

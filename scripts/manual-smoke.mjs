@@ -398,4 +398,144 @@ assert.ok(readFileSync(join(dataDir, "export/dataset.csv"), "utf8").startsWith("
 assert.ok(existsSync(join(dataDir, "export/resumos", idA + ".md")), "resumo md");
 assert.ok(dossierDirs().length >= 4, "dossiês em disco");
 
+// ---- LIVE simulado: posição pelo delta real da ATA (caso FROGBOY
+// 2026-12-20: quote 5.701.826.572, recebido +1,008%, sobra na carteira)
+{
+  const liveDir = mkdtempSync(join(tmpdir(), "manual-smoke-live-"));
+  const N = M("N"), O = M("R"), P = M("P"), Q = M("Q"); // R: "O" não é base58
+  for (const m of [N, O, P, Q]) { prices.set(m, 1); execPrices.set(m, 1); walletRaw.set(m, 0n); }
+  const actualFactor = new Map([[N, 1.01008], [O, 0.99], [P, 1.02], [Q, 1]]);
+  const balanceFailures = new Map(); // mint -> leituras que falham
+  const sellLeaveResidual = new Map([[Q, 100_000n]]); // 1ª venda deixa resíduo
+  let liveSeq = 0;
+  const liveQueue = { seq: 0, commands: [] };
+  const sendLive = (cmd) => {
+    const full = { ...cmd, seq: ++liveSeq, issuedAtMs: Date.now() };
+    liveQueue.seq = liveSeq; liveQueue.commands.push(full);
+    writeFileSync(join(liveDir, "commands.json"), JSON.stringify(liveQueue));
+  };
+  const readLiveState = () => JSON.parse(readFileSync(join(liveDir, "state.json"), "utf8"));
+  const liveSlot = (mint) => readLiveState().slots.find((s) => s.mint === mint);
+  const liveEvents = (id) => readFileSync(join(liveDir, id, "events.jsonl"), "utf8")
+    .split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const liveDossier = (id) => JSON.parse(readFileSync(join(liveDir, id, "dossier.json"), "utf8"));
+  async function waitLive(label, fn, ms = 10000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try { const v = fn(); if (v) return v; } catch {}
+      await sleep(60);
+    }
+    throw new Error("timeout live: " + label + " state=" + JSON.stringify(readLiveState()).slice(0, 1200));
+  }
+  const depsLive = {
+    ...deps,
+    walletBalanceRaw: async (_owner, mint) => {
+      const fails = balanceFailures.get(mint) ?? 0;
+      if (fails > 0) { balanceFailures.set(mint, fails - 1); throw new Error("RPC down (fake)"); }
+      return walletRaw.get(mint) ?? 0n;
+    },
+    executeSwap: async (o) => {
+      if (o.side === "buy") {
+        const q = await deps.quoteBuy(o.mint, o.sol);
+        const before = walletRaw.get(o.mint) ?? 0n;
+        const actual = BigInt(Math.floor(Number(q.outAmount) * (actualFactor.get(o.mint) ?? 1)));
+        walletRaw.set(o.mint, before + actual);
+        if (o.mint === P) balanceFailures.set(P, 3); // leitura pós-fill falha 3x
+        // Executor devolve o QUOTE sem confirmação: runtime resolve pelo saldo.
+        return { ok: true, dryRun: false, tokensRaw: q.outAmount,
+          quoteOutAmount: q.outAmount, fillConfirmedOnchain: false,
+          balBeforeRaw: before.toString(), signature: "sigBuy" + o.mint[0],
+          costSol: o.sol + 0.00002 + o.rentEstSol, routeLabel: "FakeAMM",
+          priceImpactPct: 0.1, ataExistedBefore: false };
+      }
+      const q = await deps.quoteSell(o.mint, o.tokensRaw);
+      const leave = sellLeaveResidual.get(o.mint) ?? 0n;
+      sellLeaveResidual.delete(o.mint);
+      walletRaw.set(o.mint, (walletRaw.get(o.mint) ?? 0n) - o.tokensRaw + leave);
+      return { ok: true, dryRun: false, tokensRaw: o.tokensRaw.toString(),
+        signature: "sigSell" + o.mint[0] + Math.random(),
+        costSol: Number(q.otherAmountThreshold) / 1e9 - 0.00002,
+        routeLabel: "FakeAMM", priceImpactPct: 0.1 };
+    },
+    closeAta: async (mint) => (walletRaw.get(mint) ?? 0n) === 0n
+      ? { ok: true, skipped: false, rentRecoveredSol: 0.000767, signature: "sigClose", detail: "fechada" }
+      : { ok: true, skipped: true, rentRecoveredSol: 0, detail: "saldo residual" },
+  };
+  const liveRuntime = runManual({ dataDir: liveDir, mode: "live", deps: depsLive,
+    pollMs: 50, candleMs: 600_000, retrySleepMs: 10, watchWallet: M("W") });
+  await waitLive("boot live", () => readLiveState().running);
+  const addLive = (id, mint) => sendLive({ id, command: "add_opportunity", params: {
+    mint, firstBuySol: 0.05, minProfitPct: 50, firstBuyDipPct: 0, stopLossPct: 50 } });
+
+  // N: recebido > quote -> posição = actual, venda vende tudo, ATA fecha
+  addLive("addN", N);
+  await waitLive("N em posição", () => liveSlot(N)?.position.buys === 1);
+  const idN = liveSlot(N).id;
+  const quoteN = BigInt(Math.floor(0.05 * SOL_PX * 10 ** DEC));
+  const actualN = BigInt(Math.floor(Number(quoteN) * 1.01008));
+  assert.equal(liveSlot(N).position.tokensRaw, actualN.toString(),
+    "posição = recebido real, não quote");
+  const fillN = liveEvents(idN).find((e) => e.type === "fill_compra");
+  assert.equal(fillN.actualReceivedRaw, actualN.toString(), "actualReceivedRaw no dossiê");
+  assert.equal(fillN.quoteOutAmount, quoteN.toString(), "quoteOutAmount no dossiê");
+  assert.ok(fillN.slippageVsQuotePct > 1 && fillN.slippageVsQuotePct < 1.02,
+    "diferença vs quote ~+1,008% registrada");
+  assert.equal(fillN.fillConfirmedOnchain, true);
+  sendLive({ id: "sellN", command: "sell_now", slotId: idN });
+  await waitLive("N vendido", () => !liveSlot(N));
+  assert.equal(walletRaw.get(N), 0n, "sem sobra na carteira");
+  assert.equal(liveDossier(idN).result.residualRaw, "0");
+  assert.ok(liveEvents(idN).find((e) => e.type === "fill_venda").ata.ok &&
+    !liveEvents(idN).find((e) => e.type === "fill_venda").ata.skipped,
+    "close ATA confirmado, rent recuperado");
+
+  // O: recebido < quote -> posição menor, sem vender o que não tem
+  addLive("addO", O);
+  await waitLive("O em posição", () => liveSlot(O)?.position.buys === 1);
+  const idO = liveSlot(O).id;
+  const actualO = BigInt(Math.floor(Number(quoteN) * 0.99));
+  assert.equal(liveSlot(O).position.tokensRaw, actualO.toString(),
+    "actual < quote: posição = actual");
+  sendLive({ id: "sellO", command: "sell_now", slotId: idO });
+  await waitLive("O vendido", () => !liveSlot(O));
+  assert.equal(walletRaw.get(O), 0n, "O sem sobra nem venda fantasma");
+
+  // P: leitura pós-fill falha -> não confirmado -> reconcilia pelo saldo
+  addLive("addP", P);
+  await waitLive("P em posição", () => liveSlot(P)?.position.buys === 1);
+  const idP = liveSlot(P).id;
+  const actualP = BigInt(Math.floor(Number(quoteN) * 1.02));
+  await waitLive("P reconciliado", () =>
+    liveSlot(P)?.position.tokensRaw === actualP.toString() &&
+    liveSlot(P)?.positionUnconfirmedOnchain === false);
+  assert.ok(liveEvents(idP).some((e) => e.type === "posicao_nao_confirmada_onchain"),
+    "não confirmado registrado");
+  assert.ok(liveEvents(idP).some((e) => e.type === "ajuste_fill_reconciliado"),
+    "ajuste de fill reconciliado");
+  assert.ok(!liveEvents(idP).some((e) => e.type === "external_buy"),
+    "diferença do fill não vira external_buy fantasma");
+  sendLive({ id: "sellP", command: "sell_now", slotId: idP });
+  await waitLive("P vendido", () => !liveSlot(P));
+  assert.equal(walletRaw.get(P), 0n, "P sem sobra após reconciliar");
+
+  // Q: venda deixa resíduo -> varredura vende e só então fecha ATA
+  addLive("addQ", Q);
+  await waitLive("Q em posição", () => liveSlot(Q)?.position.buys === 1);
+  const idQ = liveSlot(Q).id;
+  sendLive({ id: "sellQ", command: "sell_now", slotId: idQ });
+  await waitLive("Q vendido", () => !liveSlot(Q));
+  assert.equal(walletRaw.get(Q), 0n, "resíduo varrido, carteira zerada");
+  assert.ok(liveEvents(idQ).some((e) => e.type === "residuo_pos_venda_detectado"),
+    "resíduo detectado registrado");
+  assert.ok(liveEvents(idQ).some((e) => e.type === "varredura_residuo"),
+    "varredura registrada");
+  assert.equal(liveDossier(idQ).result.sweptRaw, "100000");
+  assert.ok(liveDossier(idQ).result.sweepNetSol > 0, "líquido da varredura no resultado");
+  assert.ok(!liveEvents(idQ).find((e) => e.type === "fill_venda").ata.skipped,
+    "ATA fechou após varredura");
+
+  writeFileSync(join(liveDir, "stop-request.json"), "{}");
+  await liveRuntime;
+}
+
 console.log("smoke:manual OK", { dossiers: dossierDirs().length, datasetRows: rows.length, dataDir });
