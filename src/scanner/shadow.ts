@@ -14,6 +14,7 @@ import {
 } from "../signals/opportunity.js";
 import { fetchWithTimeout, sleep } from "../market/http-retry.js";
 import { executeLiveSwap, walletMintBalanceRaw } from "../execution/live.js";
+import { appConfig } from "../config.js";
 import {
   RateBudget,
   alternativeProfile,
@@ -114,12 +115,24 @@ const FORWARD_HORIZONS_SEC = [60, 120, 300];
  *  entryPriceUsd 2,4× e disparou entry_invalidated instantâneo no
  *  dry-run de revisão 2026-12-19. */
 let solPriceLiveUsd: number | null = null;
+// Env explícito válido conta como preço conhecido (escolha do Adriano);
+// default 150 sem fetch vivo NÃO conta: se o Jupiter falhar no boot, o
+// scanner rodava com 150 em silêncio e o bug do entryPrice inflado
+// voltava (visto em dry-run sem rede, 2026-12-19). Fail-closed:
+// sem preço conhecido, gate não aprova entrada.
+const solPriceEnvExplicit = (() => {
+  const n = Number(process.env.SOL_PRICE_USD);
+  return process.env.SOL_PRICE_USD !== undefined && Number.isFinite(n) && n > 0;
+})();
+function solPriceKnown(): boolean {
+  return solPriceLiveUsd != null || solPriceEnvExplicit;
+}
 function solPriceUsd(): number {
   if (solPriceLiveUsd && solPriceLiveUsd > 0) return solPriceLiveUsd;
   const n = Number(process.env.SOL_PRICE_USD ?? 150);
   return Number.isFinite(n) && n > 0 ? n : 150;
 }
-async function refreshSolPrice(): Promise<void> {
+async function refreshSolPrice(): Promise<boolean> {
   try {
     const r = await fetch(
       "https://lite-api.jup.ag/tokens/v2/search?query=So11111111111111111111111111111111111111112",
@@ -133,8 +146,13 @@ async function refreshSolPrice(): Promise<void> {
       // Executor lê SOL_PRICE_USD do env: sincronizar p/ quote amount
       // e entry price usarem o mesmo preço.
       process.env.SOL_PRICE_USD = String(px);
+      // appConfig congela solPriceUsd no boot; caminhos paper/quote/
+      // breakeven leem dele — sincronizar p/ não divergir do env.
+      appConfig.solPriceUsd = px;
+      return true;
     }
   } catch { /* mantém env/fallback */ }
+  return false;
 }
 
 interface PendingForward {
@@ -155,6 +173,7 @@ export async function runScannerShadow(
   let targetReached = false; // meta atingida: sem entradas, aguardando slots
   let roundDone = false;
   let entriesInFlight = 0;
+  let lastSolPriceWarnMs = 0;
   let sellAbandoned = false;
   // Gecko free pune burst: orçamento baixo + espaçamento de 4s entre calls.
   const geckoBudget = new RateBudget(cfg.geckoBudgetPerMin, 60_000, 5_000);
@@ -821,6 +840,16 @@ export async function runScannerShadow(
         ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
     if (pastDeadline || targetReached || sellingMints.has(token.mint) || quarantinedMints.has(token.mint)) return; // sem entradas novas / venda em voo
+    if (!solPriceKnown()) {
+      // Preço SOL desconhecido (fetch vivo falhou e env é o default):
+      // entrar precificaria lote/entry com 150 fictício. Bloqueia e
+      // avisa no journal (throttle 60s); timer de 60s tenta de novo.
+      if (nowMs - lastSolPriceWarnMs >= 60_000) {
+        lastSolPriceWarnMs = nowMs;
+        journal("sol_price_indisponivel_entrada_bloqueada", { symbol: token.symbol, mint: token.mint });
+      }
+      return;
+    }
     if (slots.has(token.mint)) return;
     if (slots.size >= MAX_SLOTS) {
       journal("signal_skipped_slots_full", { symbol: token.symbol, mint: token.mint });
@@ -1226,10 +1255,13 @@ export async function runScannerShadow(
       }
       writeState(true);
     } catch {} }, 3_000);
-  await refreshSolPrice();
+  // Boot: retry curto do preço vivo antes de abrir o gate; sem ele e
+  // sem env explícito, entradas ficam bloqueadas (fail-closed).
+  for (let i = 0; i < 5 && !(await refreshSolPrice()); i++) await sleep(1_500);
   const solPriceTimer = setInterval(() => { void refreshSolPrice(); }, 60_000);
   journal("start", {
     solPriceUsd: solPriceUsd(),
+    solPriceKnown: solPriceKnown(),
     durationMs: cfg.durationMs,
     watchlistSize: cfg.watchlistSize,
     geckoBudgetPerMin: cfg.geckoBudgetPerMin,
