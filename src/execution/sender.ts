@@ -101,6 +101,23 @@ export async function getMintBalanceRaw(
   );
 }
 
+/** ATA do mint existe na carteira? Distingue ATA vazia de inexistente. */
+export async function hasMintAccount(
+  conn: Connection,
+  ownerBase58: string,
+  mint: string
+): Promise<boolean | null> {
+  try {
+    const res = await conn.getParsedTokenAccountsByOwner(
+      new PublicKey(ownerBase58),
+      { mint: new PublicKey(mint) }
+    );
+    return res.value.length > 0;
+  } catch {
+    return null;
+  }
+}
+
 export type SigConfirmOutcome =
   | { status: "confirmed" }
   | { status: "failed"; err: unknown }
@@ -281,16 +298,22 @@ export async function fetchTxDeltas(
 
 async function withDeltas(
   result: SendResult,
-  conn: Connection
+  conn: Connection,
+  mint?: string
 ): Promise<SendResult> {
   if (result.ok && result.confirmed && result.signature && result.publicKey) {
-    const deltas = await fetchTxDeltas(
-      conn,
-      result.signature,
-      result.publicKey,
-      appConfig.mint
-    );
-    if (deltas) return { ...result, deltas };
+    // Retry + mint do slot: tentativa única com mint global deixava
+    // fill sem deltas (rent fora do PnL) e tokenDelta do token errado.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) await sleep(750 * attempt);
+      const deltas = await fetchTxDeltas(
+        conn,
+        result.signature,
+        result.publicKey,
+        mint ?? appConfig.mint
+      );
+      if (deltas) return { ...result, deltas };
+    }
   }
   return result;
 }
@@ -304,6 +327,8 @@ export async function sendWithTip(opts: {
   dryRun?: boolean;
   /** Fee payer esperado (wallet do taker) — conferido antes de assinar. */
   expectedFeePayer?: string;
+  /** Mint do slot p/ deltas reais (default mint global). */
+  mint?: string;
 }): Promise<SendResult> {
   let tx: VersionedTransaction;
   try {
@@ -426,7 +451,8 @@ export async function sendWithTip(opts: {
       }
       return withDeltas(
           { ok: true, signature: sig, publicKey: pub, confirmed: true },
-          conn
+          conn,
+          opts.mint
         );
     }
   } catch (err) {
@@ -439,7 +465,8 @@ export async function sendWithTip(opts: {
       if (outcome.status === "confirmed") {
         return withDeltas(
             { ok: true, signature: sig, publicKey: pub, confirmed: true },
-            conn
+            conn,
+            opts.mint
           );
       }
       if (outcome.status === "failed") {
@@ -471,7 +498,8 @@ export async function sendWithTip(opts: {
   if (outcome.status === "confirmed") {
     return withDeltas(
         { ok: true, signature: sig, publicKey: pub, confirmed: true },
-        conn
+        conn,
+        opts.mint
       );
   }
   if (outcome.status === "failed") {

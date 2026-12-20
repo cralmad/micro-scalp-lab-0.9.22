@@ -115,6 +115,7 @@ const FORWARD_HORIZONS_SEC = [60, 120, 300];
  *  entryPriceUsd 2,4× e disparou entry_invalidated instantâneo no
  *  dry-run de revisão 2026-12-19. */
 let solPriceLiveUsd: number | null = null;
+let solPriceLiveAtMs = 0;
 // Env explícito válido conta como preço conhecido (escolha do Adriano);
 // default 150 sem fetch vivo NÃO conta: se o Jupiter falhar no boot, o
 // scanner rodava com 150 em silêncio e o bug do entryPrice inflado
@@ -125,7 +126,9 @@ const solPriceEnvExplicit = (() => {
   return process.env.SOL_PRICE_USD !== undefined && Number.isFinite(n) && n > 0;
 })();
 function solPriceKnown(): boolean {
-  return solPriceLiveUsd != null || solPriceEnvExplicit;
+  const liveFresh =
+    solPriceLiveUsd != null && Date.now() - solPriceLiveAtMs < 5 * 60_000;
+  return liveFresh || solPriceEnvExplicit;
 }
 function solPriceUsd(): number {
   if (solPriceLiveUsd && solPriceLiveUsd > 0) return solPriceLiveUsd;
@@ -143,6 +146,7 @@ async function refreshSolPrice(): Promise<boolean> {
     const px = Number(x?.usdPrice);
     if (Number.isFinite(px) && px > 0) {
       solPriceLiveUsd = px;
+      solPriceLiveAtMs = Date.now();
       // Executor lê SOL_PRICE_USD do env: sincronizar p/ quote amount
       // e entry price usarem o mesmo preço.
       process.env.SOL_PRICE_USD = String(px);
@@ -465,7 +469,7 @@ export async function runScannerShadow(
         summary: { ...summary, finalWatchlist: undefined,
           api: { geckoRequests: geckoBudget.total, gecko429: geckoBudget.rateLimited,
             dexRequests: dexBudget.total, dex429: dexBudget.rateLimited } },
-        events: recentEvents.slice(-200),
+        events: recentEvents.slice(-600),
       }));
       renameSync(stateTmp, join(dirname(cfg.journalPath), "state.json"));
     } catch { /* UI é observadora: nunca derruba o scanner */ }
@@ -699,6 +703,7 @@ export async function runScannerShadow(
     for (const mint of jupiterMints) {
       if (geckoLookups >= 5) break;
       if (reservoir.has(mint) || watch.has(mint)) continue;
+      if (MAJOR_MINTS.has(mint)) continue;
       geckoLookups++;
       const data = await fetchJson(
         `${GT}/networks/solana/tokens/${mint}/pools?page=1&include=base_token,quote_token`,
@@ -841,7 +846,7 @@ export async function runScannerShadow(
         ?? (nascimentoProfile(token.flow, token.liquidityUsd) ? "nascimento" : null);
     if (!verdict.pass && !alt) return;
     if (pastDeadline || targetReached || sellingMints.has(token.mint) || quarantinedMints.has(token.mint)) return; // sem entradas novas / venda em voo
-    if (!solPriceKnown()) {
+    if (!solPriceKnown() && !cfg.paper) {
       // Preço SOL desconhecido (fetch vivo falhou e env é o default):
       // entrar precificaria lote/entry com 150 fictício. Bloqueia e
       // avisa no journal (throttle 60s); timer de 60s tenta de novo.
@@ -894,12 +899,18 @@ export async function runScannerShadow(
             if (decimals != null) {
               const priceUsd = usdValue / (out / 10 ** decimals);
               if (Number.isFinite(priceUsd) && priceUsd > 0)
-                swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: Math.max(usdValue * 10, token.liquidityUsd), kind: "buy" } as any;
+                swap = { priceUsd, tsMs: Date.now(), txHash: "jupiter_quote_fallback", volumeUsd: usdValue, kind: "buy" } as any;
             }
           }
         }
       } catch { /* sem fallback, gate fail-closed como antes */ }
     }
+    // Amplitude do regime atual manda em janela/veto/risk, não só no
+    // SL: média de 10 dilui explosão recente (DECLAUDE 3%→14%/candle).
+    const amplitudeRegime = Math.max(
+      verdict.metrics.amplitudePct,
+      verdict.metrics.amplitude3Pct ?? 0
+    );
     // Fallback de quote não aprova perfil alternativo sem janela
     // rápida: quote prova rota, não fluxo real, e fabricava
     // volume/idade p/ passar no gate (3/4 entradas da rodada
@@ -910,7 +921,7 @@ export async function runScannerShadow(
     if (alt && swap?.txHash === "jupiter_quote_fallback") {
       const janela = fastWindow({
         profile: signalProfile,
-        amplitudePct: verdict.metrics.amplitudePct,
+        amplitudePct: amplitudeRegime,
         volAccel3m: verdict.metrics.volAccel3m,
         priceChangeM5Pct: token.flow.priceChangeM5Pct,
       });
@@ -929,7 +940,7 @@ export async function runScannerShadow(
     // teto de 6% ainda barra feed quebrado/pool errado.
     const janelaGate = fastWindow({
       profile: signalProfile,
-      amplitudePct: verdict.metrics.amplitudePct,
+      amplitudePct: amplitudeRegime,
       volAccel3m: verdict.metrics.volAccel3m,
       priceChangeM5Pct: token.flow.priceChangeM5Pct,
     });
@@ -989,7 +1000,7 @@ export async function runScannerShadow(
       mintAuthorityActive: auth.mint, freezeAuthorityActive: auth.freeze,
       liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
       profile: signalProfile, jupiterSus, topHoldersPct, devBalancePct, organicScore,
-      amplitudePct: verdict.metrics.amplitudePct,
+      amplitudePct: amplitudeRegime,
       volAccel3m: verdict.metrics.volAccel3m,
       priceChangeM5Pct: token.flow.priceChangeM5Pct,
     });
@@ -1007,7 +1018,7 @@ export async function runScannerShadow(
     const risk = assessRisk({
       mintAuthorityActive: auth.mint, freezeAuthorityActive: auth.freeze,
       liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
-      amplitudePct: verdict.metrics.amplitudePct, profile: signalProfile, jupiterSus, baseLotSol: cfg.baseLotSol, topHoldersPct, devBalancePct, organicScore,
+      amplitudePct: amplitudeRegime, profile: signalProfile, jupiterSus, baseLotSol: cfg.baseLotSol, topHoldersPct, devBalancePct, organicScore,
       quoteSymbol: token.quoteSymbol,
       volAccel3m: verdict.metrics.volAccel3m,
     });
@@ -1032,7 +1043,8 @@ export async function runScannerShadow(
     const amplitudeSl = Math.max(
       verdict.metrics.amplitudePct,
       verdict.metrics.amplitude3Pct ?? 0,
-      signalProfile === "nascimento" ? Math.abs(token.flow.priceChangeM5Pct ?? 0) / 2 : 0
+      signalProfile === "nascimento" && verdict.metrics.amplitudePct === 0
+        ? Math.abs(token.flow.priceChangeM5Pct ?? 0) / 2 : 0
     );
     const slPct = slByAmplitude(tpsl.sl, amplitudeSl);
     if (slPct > tpsl.sl) risk.lotSol *= tpsl.sl / slPct;
@@ -1080,7 +1092,7 @@ export async function runScannerShadow(
       // inflava ~0,00077 SOL/token novo (cruzamento 2026-12-19 22:41
       // BRT). ATA nova (saldo pré-compra zero) soma rent estimado.
       if (buyCostSol != null && !buy.dryRun && !buy.fill?.costSolIncludesFeesAndRent &&
-          (balBeforeRaw === undefined || balBeforeRaw === "0")) {
+          buy.ataExistedBefore === false) {
         const { program } = await mintAuthorities(token.mint);
         const rentSol = program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" ? 0.000767 : 0.002039;
         buyCostSol += rentSol;

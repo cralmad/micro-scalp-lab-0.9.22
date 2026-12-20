@@ -19,6 +19,7 @@ import {
   confirmSignatureStatus,
   fetchTxDeltas,
   getMintBalanceRaw,
+  hasMintAccount,
   heliusConnection,
   sendWithTip,
   type TxDeltas,
@@ -84,6 +85,8 @@ export interface LiveExecResult {
   effectiveTokensRaw?: string;
   /** Saldo raw do mint antes do swap (baseline p/ resolver amount por delta). */
   balBeforeRaw?: string;
+  /** ATA do mint já existia antes da compra (rent não é custo novo). */
+  ataExistedBefore?: boolean;
   /** Classe de erro p/ recovery distinta no caller (L1 cooldown / circuit). */
   errorClass?: LiveErrorClass;
 }
@@ -290,7 +293,7 @@ function buildFill(opts: {
       tokens,
       tokensRaw: actualRaw,
       costSol,
-      costSolIncludesFeesAndRent: !!opts.deltas,
+      costSolIncludesFeesAndRent: !!(opts.deltas && opts.deltas.solDeltaLamports < 0),
       networkFeeLamports: feeLamports,
       reason: opts.reason,
       signature: opts.signature,
@@ -415,10 +418,15 @@ export async function executeLiveSwap(opts: {
   const backoffMs = Math.max(200, appConfig.liveRetryBackoffMs);
 
   let balBefore: bigint | null = null;
+  let ataExistedBefore: boolean | undefined;
   if (!dryRun) {
     try {
       const conn = heliusConnection();
       balBefore = await getMintBalanceRaw(conn, userPublicKey, (opts.mint ?? appConfig.mint));
+      if (opts.side === "buy") {
+        ataExistedBefore =
+          (await hasMintAccount(conn, userPublicKey, (opts.mint ?? appConfig.mint))) ?? undefined;
+      }
     } catch {
       balBefore = null;
     }
@@ -577,6 +585,7 @@ export async function executeLiveSwap(opts: {
               return {
                 ok: true,
                 balBeforeRaw: balBefore?.toString(),
+            ataExistedBefore,
                 fill,
                 dryRun: false,
                 signature: lastSig,
@@ -611,6 +620,7 @@ export async function executeLiveSwap(opts: {
                 return {
                   ok: true,
                   balBeforeRaw: balBefore?.toString(),
+            ataExistedBefore,
                   fill,
                   dryRun: false,
                   signature: lastSig,
@@ -705,6 +715,7 @@ export async function executeLiveSwap(opts: {
             return {
               ok: true,
               balBeforeRaw: balBefore?.toString(),
+            ataExistedBefore,
               fill,
               dryRun: false,
               signature: lastSig,
@@ -856,6 +867,7 @@ export async function executeLiveSwap(opts: {
       lastValidBlockHeight: built.lastValidBlockHeight,
       dryRun,
       expectedFeePayer: userPublicKey,
+      mint: opts.mint,
     });
     const knownFeeLamports =
       5_000 + tip + Math.max(0, built.prioritizationFeeLamports ?? 0);
@@ -884,6 +896,7 @@ export async function executeLiveSwap(opts: {
       return {
         ok: true,
         balBeforeRaw: balBefore?.toString(),
+            ataExistedBefore,
         fill,
         dryRun: !!sent.dryRun || dryRun,
         signature: sent.signature,
@@ -936,6 +949,7 @@ export async function executeLiveSwap(opts: {
           return {
             ok: true,
             balBeforeRaw: balBefore?.toString(),
+            ataExistedBefore,
             fill,
             dryRun: false,
             signature: sent.signature,
@@ -982,6 +996,7 @@ export async function executeLiveSwap(opts: {
           return {
             ok: true,
             balBeforeRaw: balBefore?.toString(),
+            ataExistedBefore,
             fill,
             dryRun: false,
             signature: sent.signature,
@@ -1156,6 +1171,7 @@ export async function executeLiveSwap(opts: {
         return {
           ok: true,
           balBeforeRaw: balBefore?.toString(),
+            ataExistedBefore,
           fill,
           dryRun: false,
           signature: lastSig,

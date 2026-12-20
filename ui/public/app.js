@@ -57,10 +57,10 @@ async function tick(){
       <td>$${fmt(t.liquidityUsd,0)}</td><td>$${fmt(t.flow?.volumeM5Usd,0)}</td><td>${fmt(t.cheapScore,0)}</td>
       <td>${t.verdict?(t.verdict.pass?"PASS "+esc(t.verdict.profile||""):"— "+esc((t.verdict.fails||[]).slice(0,2).join(", "))):"sem candle"}</td>
       <td class="mono">${esc(t.mint)}</td></tr>`).join("");
-    const tradeEvents=(s.events||[]).filter(e=>["live_buy","live_sell","slot_occupied","slot_released","live_sell_abandonada_pnl"].includes(e.event));
+    const tradeEvents=(s.events||[]).filter(e=>["live_buy","live_sell","live_buy_failed","live_sell_failed","slot_occupied","slot_released","live_sell_abandonada_pnl"].includes(e.event));
     $("trades").innerHTML=tradeEvents.length?tradeEvents.slice().reverse().map(e=>{
-      const tipo=e.event==="live_buy"?"COMPRA":e.event==="live_sell"?"VENDA":e.event==="slot_occupied"?"ENTRADA":e.event==="slot_released"?"SAÍDA":"ABANDONADA";
-      const pnlSol=e.pnlRealSol??e.pnlSimSol??e.lossSol;
+      const tipo=e.event==="live_buy"?"COMPRA":e.event==="live_sell"?"VENDA":e.event==="live_buy_failed"?"COMPRA FALHOU":e.event==="live_sell_failed"?"VENDA FALHOU":e.event==="slot_occupied"?"ENTRADA":e.event==="slot_released"?"SAÍDA":"ABANDONADA";
+      const pnlSol=(e.event==="live_sell"||e.event==="live_sell_abandonada_pnl")?(e.pnlRealSol??e.lossSol):null;
       const preco=e.entryPriceUsd??e.gatePriceUsd;
       return `<tr><td>${new Date(e.ts).toLocaleTimeString("pt-BR")}</td>
       <td><strong>${esc(e.symbol||"")}</strong><br><span class="mono">${esc(e.mint||"")}</span></td>
