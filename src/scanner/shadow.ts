@@ -1268,7 +1268,10 @@ export async function runScannerShadow(
     // continua bloqueado: risco não sobe 4x por economia.
     if (targetGrossSol < fixedCostSol) {
       const neededLotSol = fixedCostSol / ((tpProfilePct * tpRiskMultPre) / 100);
-      if (neededLotSol <= risk.lotSol * 3 && neededLotSol <= (cfg.baseLotSol ?? 0.05)) {
+      // Extremo não sobe 3x por economia (PEPEMAS top47/dev10 lote
+      // 0,056 sem_tracao -0,00296 auditado tiro13): teto 1,5x no extremo.
+      if (neededLotSol <= risk.lotSol * (risk.tier === "extremo" ? 1.5 : 3) &&
+          neededLotSol <= (cfg.baseLotSol ?? 0.05)) {
         journal("entrada_lote_economico", {
           symbol: token.symbol, mint: token.mint, profile: signalProfile,
           riskTier: risk.tier, lotFromSol: risk.lotSol, lotToSol: neededLotSol,
