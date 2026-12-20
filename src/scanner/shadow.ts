@@ -1434,8 +1434,13 @@ export async function runScannerShadow(
   }
 
   async function refreshCandles(token: WatchToken, nowMs: number): Promise<void> {
-    token.nextCandleAtMs =
-      nowMs + (token.state === "HOT" ? cfg.hotCandleMs : cfg.candleMs);
+    // Candle por mérito: cheapScore alto é volume vivo esperando
+    // verdict — 150s de WATCH faz a janela passar antes do HOT
+    // existir (tiro4: 10min 0 pass). Orçamento Gecko é o limite:
+    // topo da watchlist 45s, meio 90s, resto 150s.
+    token.nextCandleAtMs = nowMs + (
+      token.state === "HOT" || token.cheapScore >= 75 ? cfg.hotCandleMs
+      : token.cheapScore >= 65 ? 90_000 : cfg.candleMs);
     const body = await fetchJson(
       `${GT}/networks/solana/pools/${token.pool}/ohlcv/minute?aggregate=1&limit=30&currency=usd`,
       geckoBudget,
@@ -1569,7 +1574,7 @@ export async function runScannerShadow(
       .filter((t) => nowMs >= t.nextCandleAtMs)
       .sort((a, b) => {
         const prio = (t: WatchToken) => (slots.has(t.mint) ? 0 : t.state === "HOT" ? 1 : 2);
-        return prio(a) - prio(b) || a.nextCandleAtMs - b.nextCandleAtMs;
+        return prio(a) - prio(b) || b.cheapScore - a.cheapScore || a.nextCandleAtMs - b.nextCandleAtMs;
       })[0];
     if (due) {
       await refreshCandles(due, nowMs);
