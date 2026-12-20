@@ -65,6 +65,11 @@ export function cheapScore(c: {
   // Movimento m5 extremo costuma ser topo/colapso, não oscilação aproveitável.
   const ch = Math.abs(c.priceChangeM5Pct ?? 0);
   if (ch > 60) score -= Math.min(25, (ch - 60) / 4);
+  // Volume desproporcional à liquidez = wash: não ranqueia no topo
+  // (OSTR/MEMEPLOYED cheapScore 99/96,9 drenaram em 2026-12-19).
+  const volLiq = liq > 0 ? vol / liq : 0;
+  if (volLiq > 2) score -= 35;
+  else if (volLiq > 1) score -= 18;
   return Math.round(score * 10) / 10;
 }
 
@@ -279,11 +284,11 @@ export function alternativeProfile(
   if (
     m.vol10Usd >= 30_000 &&
     m.trend5Pct >= 0 &&
-    (m.trend15Pct === null || m.trend15Pct >= 0) &&
+    m.trend15Pct !== null && m.trend15Pct >= 0 &&
     m.posInRange >= 0.6 &&
     m.amplitudePct <= 4 &&
     m.efficiency3 >= 0.35 &&
-    (m.buyPressureM5 === null || m.buyPressureM5 >= 0.48)
+    m.buyPressureM5 !== null && m.buyPressureM5 >= 0.52
   )
     return "fluxo";
   if (
@@ -588,6 +593,14 @@ export function assessRisk(input: {
     score = Math.max(score, 5);
     factors.push("organic_zero_mais_wash_extremo");
   }
+  // Audit indisponível não é audit limpo: desconhecido penaliza.
+  if (input.organicScore == null) { score += 2; factors.push("audit_jupiter_indisponivel"); }
+  // Amplitude extrema = gap através do SL (SANTABALLS ampl 18%, saída
+  // −10% com SL 2%): extremo direto, lote mínimo.
+  if (input.amplitudePct > 20) {
+    score = Math.max(score, 5);
+    factors.push("amplitude_extrema_gap");
+  }
   const tier = score <= 0 ? "baixo" : score <= 2 ? "medio" : score <= 4 ? "alto" : "extremo";
   const base = input.baseLotSol && input.baseLotSol > 0 ? input.baseLotSol : 0.10;
   const table = {
@@ -597,6 +610,41 @@ export function assessRisk(input: {
     extremo: { lotSol: base * 0.3, maxExposureMin: 3,  reentryCooldownMin: 15 },
   } as const;
   return { score, tier, factors, ...table[tier] };
+}
+
+/**
+ * Ratoeiras comprovadas = ELIMINAÇÃO, não regulação (revisão Adriano
+ * 2026-12-19): sem saída ou saída controlada pelo dev não é risco
+ * gerível. Retorna o motivo do veto ou null.
+ */
+export function trapVeto(input: {
+  mintAuthorityActive: boolean | null;
+  freezeAuthorityActive: boolean | null;
+  liquidityUsd: number;
+  vol10Usd: number;
+  profile: string;
+  jupiterSus?: boolean;
+  topHoldersPct?: number | null;
+  devBalancePct?: number | null;
+  organicScore?: number | null;
+}): string | null {
+  if (input.jupiterSus) return "suplantador_jupiter_isSus";
+  if (input.freezeAuthorityActive) return "freeze_authority_ativa_honeypot";
+  if (input.mintAuthorityActive) return "mint_authority_ativa_mint_excessivo";
+  if (input.topHoldersPct != null && input.topHoldersPct >= 60)
+    return `top_holders_${Math.round(input.topHoldersPct)}pct_concentracao_total`;
+  if (input.devBalancePct != null && input.devBalancePct >= 20)
+    return `dev_${Math.round(input.devBalancePct)}pct_dump_controlado`;
+  // Perfis aprovados só por volume Dex (fluxo/nascimento): volume é
+  // falsificável por wash. Organic zero + wash drenou 2× em
+  // 2026-12-19; audit indisponível não aprova perfil de volume.
+  const volumeProfile = input.profile === "fluxo" || input.profile === "nascimento";
+  const washLike = input.liquidityUsd > 0 && input.vol10Usd / input.liquidityUsd > 2;
+  if (volumeProfile && input.organicScore == null)
+    return "audit_indisponivel_perfil_volume";
+  if (volumeProfile && washLike && input.organicScore != null && input.organicScore < 10)
+    return "organic_zero_mais_wash_perfil_volume";
+  return null;
 }
 
 /**
@@ -625,6 +673,6 @@ export function nascimentoProfile(flow: {
   const txns = buys + sells;
   const chg = flow.priceChangeM5Pct ?? 0;
   return vol >= 10_000 && txns >= 250 && liquidityUsd >= 8_000 &&
-    buys / Math.max(1, txns) >= 0.48 && chg >= -30 && chg <= 40 &&
+    buys / Math.max(1, txns) >= 0.52 && chg >= -30 && chg <= 40 &&
     Math.abs(chg) >= 3; // oscilação mínima: FRONTIER ampl 0,4% não é oportunidade (Adriano)
 }

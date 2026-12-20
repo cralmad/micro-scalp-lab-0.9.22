@@ -29,6 +29,7 @@ import {
   lastSwapGate,
   shouldReplace,
   slByAmplitude,
+  trapVeto,
   toWatchToken,
   type Candidate,
   type WatchToken,
@@ -264,7 +265,10 @@ export async function runScannerShadow(
       const pnlSol = cfg.paper ? grossSol - 0.0016 - slot.risk.lotSol * 0.003 : grossSol;
       summary.slotPnlSimSol += pnlSol;
       if (!cfg.live) summary.slotPnlMetaSol += pnlSol; // live: meta só após venda confirmada
-      if (token) token.cooldownUntilMs = nowMs + (reason === "take_profit" ? 60_000 : slot.risk.reentryCooldownMin * 60_000); // TP: reentrar rápido, padrão repetição
+      // TP reentra rápido só em risco baixo/médio (padrão repetição);
+      // alto/extremo espera o cooldown do tier — reentrada imediata em
+      // ratoeira wash drenou na 3ª entrada (OSTR 2026-12-19).
+      if (token) token.cooldownUntilMs = nowMs + (reason === "take_profit" && (slot.risk.tier === "baixo" || slot.risk.tier === "medio") ? 60_000 : slot.risk.reentryCooldownMin * 60_000);
       journal("slot_released", {
         symbol: slot.symbol, mint: slot.mint, pool: slot.pool, profile: slot.profile,
         reason, pnlPct: Math.round(pnlPct * 100) / 100, pnlSimSol: pnlSol, paper: !!cfg.paper, extendedMin: slot.extendedMin,
@@ -764,6 +768,11 @@ export async function runScannerShadow(
         }
       } catch { /* sem fallback, gate fail-closed como antes */ }
     }
+    // Fallback de quote não aprova perfil alternativo (fluxo/
+    // nascimento/capitulação): quote prova rota, não fluxo real, e
+    // fabricava volume/idade p/ passar no gate (3/4 entradas da
+    // rodada 2026-12-19 20:43, 2 drenagens). Só verdict pass usa.
+    if (alt && swap?.txHash === "jupiter_quote_fallback") swap = null;
     const gate = lastSwapGate({
       decisionPriceUsd: token.priceUsd,
       swap,
@@ -808,11 +817,20 @@ export async function runScannerShadow(
       devBalancePct = item?.audit?.devBalancePercentage ?? null;
       organicScore = item?.organicScore ?? null;
     } catch { /* sem Jupiter, risco segue pelos outros fatores */ }
-    // Suplantador é ratoeira sem saída (Adriano): fator de ELIMINAÇÃO,
-    // exceção à regra de regular sem excluir.
-    if (jupiterSus) {
-      journal("impersonator_veto", {
-        symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
+    // Ratoeiras comprovadas = ELIMINAÇÃO (revisão Adriano 2026-12-19):
+    // suplantador, freeze/mint authority ativas, concentração total,
+    // dev com dump controlado, organic zero+wash em perfil de volume,
+    // audit indisponível em perfil de volume.
+    const veto = trapVeto({
+      mintAuthorityActive: auth.mint, freezeAuthorityActive: auth.freeze,
+      liquidityUsd: token.liquidityUsd, vol10Usd: verdict.metrics.vol10Usd,
+      profile: signalProfile, jupiterSus, topHoldersPct, devBalancePct, organicScore,
+    });
+    if (veto) {
+      journal("trap_veto", {
+        symbol: token.symbol, mint: token.mint, pool: token.pool,
+        profile: signalProfile, reason: veto,
+        topHoldersPct, devBalancePct, organicScore,
       });
       token.cooldownUntilMs = Date.now() + 30 * 60_000;
       return;

@@ -14,6 +14,8 @@ import {
   lastSwapGate,
   shouldReplace,
   slByAmplitude,
+  trapVeto,
+  cheapScore,
 } from "../src/scanner/shadow-core.ts";
 
 const now = 1_700_000_000_000;
@@ -205,7 +207,7 @@ assert.equal(
 assert.equal(alternativeProfile({ ...baseMetrics, vol10Usd: 5_000 }), null);
 
 // Risco regula, não exclui: mesmo extremo ocupa slot com lote/exposição mínimos.
-const safe = assessRisk({ mintAuthorityActive: false, freezeAuthorityActive: false, liquidityUsd: 80_000, vol10Usd: 40_000, amplitudePct: 6, profile: "oscilante" });
+const safe = assessRisk({ mintAuthorityActive: false, freezeAuthorityActive: false, liquidityUsd: 80_000, vol10Usd: 40_000, amplitudePct: 6, profile: "oscilante", organicScore: 80 });
 assert.equal(safe.tier, "baixo");
 const folioLike = assessRisk({ mintAuthorityActive: false, freezeAuthorityActive: false, liquidityUsd: 53_000, vol10Usd: 71_000, amplitudePct: 1.5, profile: "fluxo" });
 assert.ok(folioLike.factors.includes("fluxo_amplitude_baixa_grind"));
@@ -225,6 +227,24 @@ assert.equal(washTrap.tier, "extremo");
 assert.ok(washTrap.factors.includes("organic_zero_mais_wash_extremo"));
 const organicZeroSemWash = assessRisk({ mintAuthorityActive: false, freezeAuthorityActive: false, liquidityUsd: 80_000, vol10Usd: 40_000, amplitudePct: 6, profile: "oscilante", organicScore: 0 });
 assert.notEqual(organicZeroSemWash.tier, "extremo");
+
+// Ratoeiras comprovadas = veto, não regulação.
+const vetoBase = { mintAuthorityActive: false, freezeAuthorityActive: false, liquidityUsd: 80_000, vol10Usd: 40_000, profile: "oscilante", organicScore: 80 };
+assert.equal(trapVeto(vetoBase), null);
+assert.ok(trapVeto({ ...vetoBase, freezeAuthorityActive: true }));
+assert.ok(trapVeto({ ...vetoBase, mintAuthorityActive: true }));
+assert.ok(trapVeto({ ...vetoBase, jupiterSus: true }));
+assert.ok(trapVeto({ ...vetoBase, topHoldersPct: 99 }));
+assert.ok(trapVeto({ ...vetoBase, devBalancePct: 25 }));
+assert.ok(trapVeto({ ...vetoBase, profile: "fluxo", vol10Usd: 500_000, organicScore: 0 }));
+assert.ok(trapVeto({ ...vetoBase, profile: "nascimento", organicScore: null }));
+assert.equal(trapVeto({ ...vetoBase, profile: "frenetico", vol10Usd: 500_000, organicScore: 0 }), null);
+// Wash não ranqueia no topo do Discovery.
+assert.ok(cheapScore({ liquidityUsd: 25_000, volumeM5Usd: 100_000, buysM5: 600, sellsM5: 500, priceChangeM5Pct: 5 })
+  < cheapScore({ liquidityUsd: 80_000, volumeM5Usd: 40_000, buysM5: 300, sellsM5: 250, priceChangeM5Pct: 5 }));
+// Fluxo sem buyPressure/trend15 não aprova (null não é sinal).
+assert.equal(alternativeProfile({ ...baseMetrics, buyPressureM5: null }), null);
+assert.equal(alternativeProfile({ ...baseMetrics, trend15Pct: null }), null);
 
 assert.ok(nascimentoProfile({ volumeM5Usd: 52_000, buysM5: 1083, sellsM5: 742, priceChangeM5Pct: -19 }, 16_600));
 assert.ok(!nascimentoProfile({ volumeM5Usd: 2_000, buysM5: 20, sellsM5: 10, priceChangeM5Pct: 5 }, 16_600));
