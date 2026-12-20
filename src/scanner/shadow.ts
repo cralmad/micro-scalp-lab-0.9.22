@@ -265,10 +265,15 @@ export async function runScannerShadow(
       const pnlSol = cfg.paper ? grossSol - 0.0016 - slot.risk.lotSol * 0.003 : grossSol;
       summary.slotPnlSimSol += pnlSol;
       if (!cfg.live) summary.slotPnlMetaSol += pnlSol; // live: meta só após venda confirmada
-      // TP reentra rápido só em risco baixo/médio (padrão repetição);
-      // alto/extremo espera o cooldown do tier — reentrada imediata em
-      // ratoeira wash drenou na 3ª entrada (OSTR 2026-12-19).
-      if (token) token.cooldownUntilMs = nowMs + (reason === "take_profit" && (slot.risk.tier === "baixo" || slot.risk.tier === "medio") ? 60_000 : slot.risk.reentryCooldownMin * 60_000);
+      // TP reentra rápido em risco baixo/médio (padrão repetição) e na
+      // janela rápida extremo/nascimento (FIDO: repetição dentro da
+      // janela; reentrada reavalia veto — amplitude colapsou, veta).
+      // Alto/extremo sem janela espera o cooldown do tier — reentrada
+      // imediata em ratoeira wash de oscilação pequena drenou na 3ª
+      // entrada (OSTR escada 2026-12-19).
+      const fastReentry = slot.risk.factors.includes("janela_rapida_amplitude_volume_vivo")
+        || slot.profile === "nascimento";
+      if (token) token.cooldownUntilMs = nowMs + (reason === "take_profit" && (slot.risk.tier === "baixo" || slot.risk.tier === "medio" || fastReentry) ? 60_000 : slot.risk.reentryCooldownMin * 60_000);
       journal("slot_released", {
         symbol: slot.symbol, mint: slot.mint, pool: slot.pool, profile: slot.profile,
         reason, pnlPct: Math.round(pnlPct * 100) / 100, pnlSimSol: pnlSol, paper: !!cfg.paper, extendedMin: slot.extendedMin,
@@ -868,6 +873,7 @@ export async function runScannerShadow(
       profile: signalProfile, jupiterSus, topHoldersPct, devBalancePct, organicScore,
       amplitudePct: verdict.metrics.amplitudePct,
       volAccel3m: verdict.metrics.volAccel3m,
+      priceChangeM5Pct: token.flow.priceChangeM5Pct,
     });
     if (veto) {
       journal("trap_veto", {

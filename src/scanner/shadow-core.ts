@@ -652,6 +652,8 @@ export function trapVeto(input: {
   /** Amplitude média do candle % e aceleração de volume 3m. */
   amplitudePct?: number | null;
   volAccel3m?: number | null;
+  /** Proxy de oscilação p/ nascimento sem 8 candles (amplitude=0). */
+  priceChangeM5Pct?: number | null;
 }): string | null {
   if (input.jupiterSus) return "suplantador_jupiter_isSus";
   if (input.freezeAuthorityActive) return "freeze_authority_ativa_honeypot";
@@ -671,9 +673,15 @@ export function trapVeto(input: {
   // decaindo obrigam exposição longa (OSTR escada ampl 1,7%).
   const volumeProfile = input.profile === "fluxo" || input.profile === "nascimento";
   const washLike = input.liquidityUsd > 0 && input.vol10Usd / input.liquidityUsd > 2;
+  // Fluxo exige amplitude ≤4 por definição: janela rápida só existe
+  // em nascimento (ou verdict pass, onde veto de volume não se aplica).
+  // Nascimento sem 8 candles tem amplitude=0: |chgM5| é o proxy de
+  // oscilação (gate nascimento já exige vol/txns/buy-ratio vivos).
   const fastWindow =
-    (input.amplitudePct ?? 0) >= 8 &&
-    input.volAccel3m != null && input.volAccel3m >= 0.7;
+    ((input.amplitudePct ?? 0) >= 8 &&
+      input.volAccel3m != null && input.volAccel3m >= 0.7) ||
+    (input.profile === "nascimento" &&
+      Math.abs(input.priceChangeM5Pct ?? 0) >= 8);
   if (volumeProfile && input.organicScore == null)
     return "audit_indisponivel_perfil_volume";
   if (volumeProfile && washLike && input.organicScore != null && input.organicScore < 10 && !fastWindow)

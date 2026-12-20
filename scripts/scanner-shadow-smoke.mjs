@@ -246,6 +246,9 @@ assert.equal(trapVeto({ ...vetoBase, profile: "frenetico", vol10Usd: 500_000, or
 assert.equal(trapVeto({ ...vetoBase, profile: "fluxo", vol10Usd: 500_000, organicScore: 0, amplitudePct: 18, volAccel3m: 1.2 }), null);
 assert.ok(trapVeto({ ...vetoBase, profile: "fluxo", vol10Usd: 500_000, organicScore: 0, amplitudePct: 1.7, volAccel3m: 1.2 }));
 assert.ok(trapVeto({ ...vetoBase, profile: "fluxo", vol10Usd: 500_000, organicScore: 0, amplitudePct: 18, volAccel3m: 0.3 }));
+// Nascimento sem candles: |chgM5| é proxy de oscilação da janela.
+assert.equal(trapVeto({ ...vetoBase, profile: "nascimento", vol10Usd: 500_000, organicScore: 0, amplitudePct: 0, volAccel3m: null, priceChangeM5Pct: -12 }), null);
+assert.ok(trapVeto({ ...vetoBase, profile: "nascimento", vol10Usd: 500_000, organicScore: 0, amplitudePct: 0, volAccel3m: null, priceChangeM5Pct: 4 }));
 // Wash não ranqueia no topo do Discovery.
 assert.ok(cheapScore({ liquidityUsd: 25_000, volumeM5Usd: 100_000, buysM5: 600, sellsM5: 500, priceChangeM5Pct: 5 })
   < cheapScore({ liquidityUsd: 80_000, volumeM5Usd: 40_000, buysM5: 300, sellsM5: 250, priceChangeM5Pct: 5 }));
