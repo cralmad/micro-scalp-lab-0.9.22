@@ -1221,8 +1221,9 @@ export async function runScannerShadow(
     // TP escala com amplitude no frenético/nascimento (tiro1: ampl
     // 16-19% com TP2% x tier extremo 0,45 = alvo 0,00018 << rent;
     // oscilação grande paga alvo maior sem esperar TP largo fixo).
-    const tpProfilePct = signalProfile === "frenetico" || signalProfile === "nascimento"
-      ? Math.min(4.5, Math.max(tpsl.tp, amplitudeSl * 0.22)) : tpsl.tp;
+    // Todos perfis: Akame oscilante extremo tiro12 TP2% alvo
+    // 0,00016 << rent, bloqueado economia.
+    const tpProfilePct = Math.min(4.5, Math.max(tpsl.tp, amplitudeSl * 0.22));
     const slPct = slByAmplitude(tpsl.sl, amplitudeSl);
     if (slPct > tpsl.sl) risk.lotSol *= tpsl.sl / slPct;
     // Freio Muse pode ter chegado durante o gate (fetch de segundos):
@@ -1258,7 +1259,7 @@ export async function runScannerShadow(
     // +3,47% virou quote +1,09% (slippage) e auditado -0,00136.
     // Alvo bruto >=1,6x custo fixo p/ rent alto; pump/2022 segue 1,0x.
     const fixedCostSol = (rentEstSol + 0.00004) * (rentEstSol > 0.001 ? 1.6 : 1);
-    const tpRiskMultPre = risk.tier === "extremo" ? 0.45 : risk.tier === "alto" ? 0.6 : 1;
+    const tpRiskMultPre = risk.tier === "extremo" ? 0.6 : risk.tier === "alto" ? 0.6 : 1;
     const targetGrossSol = risk.lotSol * (tpProfilePct * tpRiskMultPre) / 100;
     // Lote mínimo econômico: se falta pouco (<=25% do lote do tier e
     // <= lote base), sobe o lote até o alvo cobrir o fixo em vez de
@@ -1410,7 +1411,7 @@ export async function runScannerShadow(
     const buyOverheadSol = buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : risk.lotSol * 0.016;
     const sellCostPct = 0.8 + Math.min(3, (risk.lotSol * solPriceUsd() / Math.max(1, token.liquidityUsd)) * 100);
     const dragPct = (buyOverheadSol / risk.lotSol) * 100 + sellCostPct;
-    const tpRiskMult = risk.tier === "extremo" ? 0.45 : risk.tier === "alto" ? 0.6 : 1;
+    const tpRiskMult = risk.tier === "extremo" ? 0.6 : risk.tier === "alto" ? 0.6 : 1;
     const tpPctNet = tpProfilePct * tpRiskMult + dragPct;
     slots.set(token.mint, {
       symbol: token.symbol, mint: token.mint, pool: token.pool, profile: signalProfile,
