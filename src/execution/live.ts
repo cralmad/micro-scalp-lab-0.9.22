@@ -344,15 +344,21 @@ async function buildFillWithDeltas(
 ): Promise<PaperFill> {
   let deltas: TxDeltas | null = opts.deltas ?? null;
   if (!deltas && opts.signature && !opts.dryRun) {
-    try {
-      deltas = await fetchTxDeltas(
-        heliusConnection(),
-        opts.signature,
-        opts.ownerBase58,
-        (opts.mint ?? appConfig.mint)
-      );
-    } catch {
-      deltas = null;
+    // Retry: getTransaction logo após confirm costuma voltar null e o
+    // fallback quote exclui rent ATA do custo (rodada 2026-12-19
+    // 22:30 BRT: journal +0,00119 vs on-chain −0,00010).
+    for (let attempt = 0; attempt < 4 && !deltas; attempt++) {
+      if (attempt > 0) await sleep(750 * attempt);
+      try {
+        deltas = await fetchTxDeltas(
+          heliusConnection(),
+          opts.signature,
+          opts.ownerBase58,
+          (opts.mint ?? appConfig.mint)
+        );
+      } catch {
+        deltas = null;
+      }
     }
   }
   return buildFill({ ...opts, deltas });

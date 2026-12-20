@@ -201,7 +201,7 @@ export async function runScannerShadow(
   const pendingLiveSells = new Set<Promise<void>>();
   const sellingMints = new Set<string>();
   const quarantinedMints = new Set<string>();
-  const mintAuthCache = new Map<string, { mint: boolean | null; freeze: boolean | null; decimals: number | null }>();
+  const mintAuthCache = new Map<string, { mint: boolean | null; freeze: boolean | null; decimals: number | null; program?: string }>();
   let discoveryPausedLogged = false;
 
   /** Authorities + decimals reais do mint (RPC, cache por mint).
@@ -210,7 +210,7 @@ export async function runScannerShadow(
   async function mintAuthorities(mint: string) {
     const cached = mintAuthCache.get(mint);
     if (cached) return cached;
-    let out: { mint: boolean | null; freeze: boolean | null; decimals: number | null } =
+    let out: { mint: boolean | null; freeze: boolean | null; decimals: number | null; program?: string } =
       { mint: null, freeze: null, decimals: null };
     try {
       const helius = process.env.HELIUS_RPC_URL;
@@ -226,7 +226,8 @@ export async function runScannerShadow(
       if (info) {
         const dec = Number(info.decimals);
         out = { mint: info.mintAuthority != null, freeze: info.freezeAuthority != null,
-          decimals: Number.isInteger(dec) && dec >= 0 && dec <= 18 ? dec : null };
+          decimals: Number.isInteger(dec) && dec >= 0 && dec <= 18 ? dec : null,
+          program: j?.result?.value?.owner };
         mintAuthCache.set(mint, out);
       }
     } catch { /* desconhecido = fator de risco, não exclusão */ }
@@ -1075,6 +1076,18 @@ export async function runScannerShadow(
       });
       if (!buy.ok) { token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return; }
       buyCostSol = buy.fill?.costSol;
+      // Fill sem deltas on-chain exclui rent ATA do custo: PnL real
+      // inflava ~0,00077 SOL/token novo (cruzamento 2026-12-19 22:41
+      // BRT). ATA nova (saldo pré-compra zero) soma rent estimado.
+      if (buyCostSol != null && !buy.dryRun && !buy.fill?.costSolIncludesFeesAndRent &&
+          (balBeforeRaw === undefined || balBeforeRaw === "0")) {
+        const { program } = await mintAuthorities(token.mint);
+        const rentSol = program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" ? 0.000767 : 0.002039;
+        buyCostSol += rentSol;
+        journal("buy_cost_rent_estimado", {
+          symbol: token.symbol, mint: token.mint, rentSol, buyCostSol,
+        });
+      }
       // Preço de entrada = fill real, não o preço do gate: lote SOL
       // (sem overhead/rent, que já entra no drag do TP — sem dupla
       // contagem) / tokens recebidos com decimals reais do mint.
