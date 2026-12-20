@@ -1008,10 +1008,14 @@ export async function runScannerShadow(
       // oscilante trend1 -0,36% invalidada -20% em 33s, -0,008266 SOL
       // auditado apagou os TPs). Trend1 positivo mantém repetição.
       const janelaExaurida = (tpCountByMint.get(token.mint) ?? 0) >= 2 && m.candles > 0 && m.trend1Pct < 0;
-      if (semCandleCego || nascimentoVelho || facaCaindo || topoNascimento || janelaExaurida) {
+      // Frenético sem aceleração atual é janela morta (KIN3TIQ tiro14
+      // volAccel1m 0,16 txnAccel 0,72 sem_tracao -0,00436 auditado).
+      const freneticoMorto = signalProfile === "frenetico" && m.candles > 0 &&
+        (m.volAccel1m ?? 1) < 0.4 && (m.txnAccel ?? 1) < 1;
+      if (semCandleCego || nascimentoVelho || facaCaindo || topoNascimento || janelaExaurida || freneticoMorto) {
         journal("entrada_bloqueada_direcao", {
           symbol: token.symbol, mint: token.mint, profile: signalProfile,
-          motivo: nascimentoVelho ? "nascimento_sintetico_velho" : semCandleCego ? "sem_candle_sem_janela" : topoNascimento ? "nascimento_topo_range" : janelaExaurida ? "janela_exaurida_pos_tp" : "trend1_contra_pos_alta",
+          motivo: freneticoMorto ? "frenetico_sem_aceleracao" : nascimentoVelho ? "nascimento_sintetico_velho" : semCandleCego ? "sem_candle_sem_janela" : topoNascimento ? "nascimento_topo_range" : janelaExaurida ? "janela_exaurida_pos_tp" : "trend1_contra_pos_alta",
           trend1Pct: m.trend1Pct, trend5Pct: m.trend5Pct, trend15Pct: m.trend15Pct,
           posInRange: m.posInRange, candles: m.candles, chgM5Pct: chgM5,
         });
