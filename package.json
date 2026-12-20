@@ -33,7 +33,10 @@
     "scanner:validate": "node scripts/scanner-validate-onchain.mjs",
     "smoke:scanner-shadow": "tsx scripts/scanner-shadow-smoke.mjs",
     "smoke:muse-api": "node scripts/muse-api-smoke.mjs",
-    "muse:api": "node scripts/muse-api.mjs"
+    "muse:api": "node scripts/muse-api.mjs",
+    "manual": "tsx src/manual-trade.ts",
+    "manual:export": "node scripts/manual-export.mjs",
+    "smoke:manual": "tsx scripts/manual-smoke.mjs"
   },
   "engines": {
     "node": ">=20"

@@ -6,13 +6,19 @@
 <title>micro-scalp-lab · Scanner multi-token</title>
 <link rel="stylesheet" href="/app.css" />
 <link rel="icon" href="data:," />
-<link rel="stylesheet" href="/app.css" />
 </head>
 <body>
 <main class="wrap">
 <header class="head">
 <h1>Scanner multi-token</h1>
 <p class="sub">Discovery + Executor · 3 slots · tempo real (2s)</p>
+<div class="badges" role="tablist">
+<button id="tabAuto" role="tab">Automático (Discovery)</button>
+<button id="tabManual" role="tab">Manual (oportunidade + dossiê)</button>
+</div>
+<p id="conflict" class="sub"></p>
+
+<section id="panelAuto">
 <div class="badges">
 <label>Tempo da rodada (min) * <input id="minutes" type="number" min="1" max="240" step="1" required placeholder="ex.: 30" class="w6"></label>
 <label>Lote base (SOL) * <input id="baseLot" type="number" min="0.01" max="5" step="0.01" required placeholder="ex.: 0.10" class="w6"></label>
@@ -30,27 +36,72 @@
 <button data-start="live-dry">▶ Live-dry</button>
 <button id="btnLive">▶ LIVE REAL</button>
 <button id="btnStop">■ Parar</button>
-</div><p id="ctl"></p>
+</div>
+</section>
+
+<section id="panelManual" hidden>
+<p class="sub">Você insere o mint; a feature seleciona o pool e registra o dossiê completo
+(data-manual/) para aprendizado. Sem limite de tempo de exposição.
+Lucro/Stop são sobre a posição inteira: líquido estimado da venda vs custo total real acumulado.</p>
+<div class="badges">
+<label>Mint da oportunidade * <input id="mMint" type="text" placeholder="mint base58" class="wMint" autocomplete="off"></label>
+<label>Valor da primeira compra (SOL) * <input id="mFirstBuy" type="number" min="0" step="0.01" placeholder="ex.: 0.10" class="w6"></label>
+<label>% Lucro mínimo * <input id="mMinProfit" type="number" min="0" step="0.1" placeholder="ex.: 2" class="w6"></label>
+<label>% recuo p/ primeira compra (desde o topo após o start; vazio/0 = imediata)
+<input id="mDip" type="number" min="0" step="0.1" placeholder="ex.: 3" class="w6"></label>
+<label>Stop Loss % * <input id="mStopLoss" type="number" min="0" max="100" step="0.1" placeholder="ex.: 3" class="w6"></label>
+</div>
+<div class="badges">
+<label>Valor de recompra automática (SOL, opcional) <input id="mRebuySol" type="number" min="0" step="0.01" placeholder="ex.: 0.05" class="w6"></label>
+<label>Quantidade de recompras (obrigatória se houver recompra) <input id="mRebuyCount" type="number" min="1" step="1" placeholder="ex.: 2" class="w6"></label>
+<label>Range % recuo recompra — de (desde a última compra) <input id="mRebuyMin" type="number" min="0" step="0.1" placeholder="ex.: 2" class="w6"></label>
+<label>até % <input id="mRebuyMax" type="number" min="0" step="0.1" placeholder="ex.: 5" class="w6"></label>
+<label><input id="mSellOnly" type="checkbox"> Apenas vender (adota saldo da carteira; sem entrada/recompra)</label>
+</div>
+<div class="badges">
+<button data-mstart="paper">▶ Paper manual</button>
+<button data-mstart="live-dry">▶ Live-dry manual</button>
+<button id="btnManualLive">▶ LIVE REAL manual</button>
+<button id="btnManualAdd">＋ Adicionar oportunidade</button>
+<button id="btnManualStop">■ Parar manual (não vende)</button>
+</div>
+<p class="sub" id="manualNote"></p>
+</section>
+
+<p id="ctl"></p>
 <div class="badges" id="badges"></div>
 <p id="meta"></p>
 </header>
 
 <section><h2>Executor — slots em execução</h2><div class="cards" id="slots"></div></section>
 
-<section><h2>Diagnóstico da rodada</h2><div id="diag"></div></section>
+<section><h2>Diagnóstico</h2><div id="diag"></div></section>
 
 <details open><summary>Transações efetuadas — de onde veio o PnL</summary>
 <table><thead><tr><th>Hora</th><th>Token</th><th>Tipo</th><th>Lote</th><th>Preço</th><th>PnL</th><th>Motivo</th><th>Assinatura</th></tr></thead>
 <tbody id="trades"></tbody></table></details>
 
-<details open><summary>Discovery — watchlist / oportunidades</summary>
+<details open id="discoverySection"><summary>Discovery — watchlist / oportunidades (só automático)</summary>
 <table><thead><tr><th>Token</th><th>Estado</th><th>Liquidez</th><th>Vol m5</th><th>Score</th><th>Veredito</th><th>Mint</th></tr></thead>
 <tbody id="watch"></tbody></table></details>
 
-<details open><summary>Eventos — entradas, saídas, reentradas, vetos, live</summary>
+<details open><summary>Eventos — entradas, saídas, reentradas, vetos, live, comandos manuais</summary>
 <table><thead><tr><th>Hora</th><th>Evento</th><th>Token</th><th>Detalhe</th></tr></thead>
 <tbody id="events"></tbody></table></details>
 </main>
+
+<dialog id="rebuyDialog">
+<form method="dialog">
+<h3 id="rebuyTitle">Recompra manual</h3>
+<p id="rebuyInfo"></p>
+<label>Valor da recompra (SOL) <input id="rebuySolInput" type="number" min="0" step="0.01" placeholder="ex.: 0.05" class="w6"></label>
+<div class="badges">
+<button id="rebuyConfirm" value="confirm">Confirmar recompra</button>
+<button id="rebuyCancel" value="cancel" formnovalidate>Cancelar</button>
+</div>
+</form>
+</dialog>
+
 <script src="/app.js"></script>
 </body>
 </html>

@@ -12,3 +12,10 @@ details{margin:.75rem 0}summary{cursor:pointer;font-weight:700}
 table{border-collapse:collapse;width:100%}td,th{padding:.25rem .5rem;text-align:left;border-bottom:1px solid #8883}
 
 .w6{width:7rem}
+
+.tabOn{outline:2px solid currentColor}
+.wMint{width:22rem;max-width:90vw}
+label{display:inline-flex;flex-direction:column;gap:.2rem;font-size:.85em}
+label:has(input[type=checkbox]){flex-direction:row;align-items:center}
+dialog{border-radius:12px;max-width:min(92vw,480px)}
+button:disabled{opacity:.45;cursor:not-allowed}
