@@ -109,10 +109,32 @@ const MAX_ROTATIONS_PER_MIN = 3;
 const FORWARD_HORIZONS_SEC = [60, 120, 300];
 
 /** SOL_PRICE_USD inválido/NaN/<=0 => 150 (mesmo fallback do executor):
- *  NaN aqui quebrava TP/lote em silêncio (comparações sempre false). */
+ *  NaN aqui quebrava TP/lote em silêncio (comparações sempre false).
+ *  Preço vivo sobrescreve: default 150 com SOL real a US$60 inflou o
+ *  entryPriceUsd 2,4× e disparou entry_invalidated instantâneo no
+ *  dry-run de revisão 2026-12-19. */
+let solPriceLiveUsd: number | null = null;
 function solPriceUsd(): number {
+  if (solPriceLiveUsd && solPriceLiveUsd > 0) return solPriceLiveUsd;
   const n = Number(process.env.SOL_PRICE_USD ?? 150);
   return Number.isFinite(n) && n > 0 ? n : 150;
+}
+async function refreshSolPrice(): Promise<void> {
+  try {
+    const r = await fetch(
+      "https://lite-api.jup.ag/tokens/v2/search?query=So11111111111111111111111111111111111111112",
+      { signal: AbortSignal.timeout(4_000) }
+    );
+    const d: any = await r.json();
+    const x = Array.isArray(d) ? d.find((t: any) => String(t.id).startsWith("So111")) : null;
+    const px = Number(x?.usdPrice);
+    if (Number.isFinite(px) && px > 0) {
+      solPriceLiveUsd = px;
+      // Executor lê SOL_PRICE_USD do env: sincronizar p/ quote amount
+      // e entry price usarem o mesmo preço.
+      process.env.SOL_PRICE_USD = String(px);
+    }
+  } catch { /* mantém env/fallback */ }
 }
 
 interface PendingForward {
@@ -323,8 +345,11 @@ export async function runScannerShadow(
               });
               const pnlRealSol = sell.ok && slot.buyCostSol != null && sell.fill?.costSol != null
                 ? sell.fill.costSol - slot.buyCostSol : null;
-              if (pnlRealSol != null && !sell.dryRun) {
-                summary.slotPnlSimSol += pnlRealSol - pnlSol; // estimativa -> real on-chain
+              if (pnlRealSol != null) {
+                // Estimativa -> real/quote: dry-run também corrige, senão
+                // PnL sim diverge do quote (dry-run revisão: sim −0,076
+                // vs quote −0,0031).
+                summary.slotPnlSimSol += pnlRealSol - pnlSol;
               }
               if (sell.ok) {
                 // Meta em live real só com PnL confirmado; dry-run conta a
@@ -1192,7 +1217,10 @@ export async function runScannerShadow(
       }
       writeState(true);
     } catch {} }, 3_000);
+  await refreshSolPrice();
+  const solPriceTimer = setInterval(() => { void refreshSolPrice(); }, 60_000);
   journal("start", {
+    solPriceUsd: solPriceUsd(),
     durationMs: cfg.durationMs,
     watchlistSize: cfg.watchlistSize,
     geckoBudgetPerMin: cfg.geckoBudgetPerMin,
@@ -1271,6 +1299,7 @@ export async function runScannerShadow(
   // sell-all: vende tudo a mercado. hold: não vende, posição fica na carteira.
   // continue: loop só sai com slots vazios; Parar manual vende tudo (segurança).
   clearInterval(slotTimer);
+  clearInterval(solPriceTimer);
   const openAtEnd = [...slots.values()];
   const flatten = stopped ? stopSell : endPolicy === "sell-all";
   if (flatten) checkSlots(Date.now(), stopped ? "parada_manual" : "fim_rodada_vender_tudo");
