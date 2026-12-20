@@ -25,6 +25,7 @@ import {
   candlesFromGecko,
   classifyWatchState,
   evictionReason,
+  fastWindow,
   lastSwapFromGecko,
   lastSwapGate,
   shouldReplace,
@@ -814,11 +815,29 @@ export async function runScannerShadow(
         }
       } catch { /* sem fallback, gate fail-closed como antes */ }
     }
-    // Fallback de quote não aprova perfil alternativo (fluxo/
-    // nascimento/capitulação): quote prova rota, não fluxo real, e
-    // fabricava volume/idade p/ passar no gate (3/4 entradas da
-    // rodada 2026-12-19 20:43, 2 drenagens). Só verdict pass usa.
-    if (alt && swap?.txHash === "jupiter_quote_fallback") swap = null;
+    // Fallback de quote não aprova perfil alternativo sem janela
+    // rápida: quote prova rota, não fluxo real, e fabricava
+    // volume/idade p/ passar no gate (3/4 entradas da rodada
+    // 2026-12-19 20:43, 2 drenagens). Exceção FIDO: janela rápida
+    // (amplitude/chg grande + volume vivo) com Gecko 429 — esperar o
+    // gate fechar perde a janela de segundos; veto/risk extremo
+    // continuam valendo depois do gate.
+    if (alt && swap?.txHash === "jupiter_quote_fallback") {
+      const janela = fastWindow({
+        profile: signalProfile,
+        amplitudePct: verdict.metrics.amplitudePct,
+        volAccel3m: verdict.metrics.volAccel3m,
+        priceChangeM5Pct: token.flow.priceChangeM5Pct,
+      });
+      if (janela) {
+        journal("gate_fallback_janela_rapida", {
+          symbol: token.symbol, mint: token.mint, profile: signalProfile,
+          amplitudePct: verdict.metrics.amplitudePct,
+          volAccel3m: verdict.metrics.volAccel3m,
+          priceChangeM5Pct: token.flow.priceChangeM5Pct,
+        });
+      } else swap = null;
+    }
     const gate = lastSwapGate({
       decisionPriceUsd: token.priceUsd,
       swap,

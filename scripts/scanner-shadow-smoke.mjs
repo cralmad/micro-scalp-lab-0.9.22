@@ -252,6 +252,10 @@ assert.ok(trapVeto({ ...vetoBase, profile: "nascimento", vol10Usd: 500_000, orga
 // Wash não ranqueia no topo do Discovery.
 assert.ok(cheapScore({ liquidityUsd: 25_000, volumeM5Usd: 100_000, buysM5: 600, sellsM5: 500, priceChangeM5Pct: 5 })
   < cheapScore({ liquidityUsd: 80_000, volumeM5Usd: 40_000, buysM5: 300, sellsM5: 250, priceChangeM5Pct: 5 }));
+// Janela rápida FIDO no ranking: wash com oscilação grande + txns
+// vivos penaliza menos que wash em escada (chg pequeno).
+assert.ok(cheapScore({ liquidityUsd: 11_700, volumeM5Usd: 132_000, buysM5: 1302, sellsM5: 851, priceChangeM5Pct: -8.9 })
+  > cheapScore({ liquidityUsd: 11_700, volumeM5Usd: 132_000, buysM5: 1302, sellsM5: 851, priceChangeM5Pct: 2 }) + 15);
 // Fluxo sem buyPressure/trend15 não aprova (null não é sinal).
 assert.equal(alternativeProfile({ ...baseMetrics, buyPressureM5: null }), null);
 assert.equal(alternativeProfile({ ...baseMetrics, trend15Pct: null }), null);

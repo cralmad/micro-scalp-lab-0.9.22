@@ -69,9 +69,13 @@ export function cheapScore(c: {
   if (ch > 60) score -= Math.min(25, (ch - 60) / 4);
   // Volume desproporcional à liquidez = wash: não ranqueia no topo
   // (OSTR/MEMEPLOYED cheapScore 99/96,9 drenaram em 2026-12-19).
+  // Exceção janela rápida (FIDO): oscilação m5 grande + txns vivos =
+  // oportunidade de segundos, penalidade cheia deixava dinheiro na
+  // mesa no ranking. Wash em escada (chg pequeno) mantém penalidade.
   const volLiq = liq > 0 ? vol / liq : 0;
-  if (volLiq > 2) score -= 35;
-  else if (volLiq > 1) score -= 18;
+  const fastWindowRank = ch >= 8 && txns >= 500;
+  if (volLiq > 2) score -= fastWindowRank ? 12 : 35;
+  else if (volLiq > 1) score -= fastWindowRank ? 6 : 18;
   return Math.round(score * 10) / 10;
 }
 
@@ -635,6 +639,26 @@ export function assessRisk(input: {
 }
 
 /**
+ * Janela rápida (FIDO 2026-12-19): oscilação grande + volume vivo =
+ * trade de segundos dentro da janela da ratoeira; risco é bandeira ×
+ * exposição. Fluxo exige amplitude ≤4: janela só em nascimento ou
+ * verdict pass. Nascimento sem candles usa |chgM5| como proxy.
+ */
+export function fastWindow(input: {
+  profile: string;
+  amplitudePct?: number | null;
+  volAccel3m?: number | null;
+  priceChangeM5Pct?: number | null;
+}): boolean {
+  return (
+    ((input.amplitudePct ?? 0) >= 8 &&
+      input.volAccel3m != null && input.volAccel3m >= 0.7) ||
+    (input.profile === "nascimento" &&
+      Math.abs(input.priceChangeM5Pct ?? 0) >= 8)
+  );
+}
+
+/**
  * Ratoeiras comprovadas = ELIMINAÇÃO, não regulação (revisão Adriano
  * 2026-12-19): sem saída ou saída controlada pelo dev não é risco
  * gerível. Retorna o motivo do veto ou null.
@@ -673,18 +697,10 @@ export function trapVeto(input: {
   // decaindo obrigam exposição longa (OSTR escada ampl 1,7%).
   const volumeProfile = input.profile === "fluxo" || input.profile === "nascimento";
   const washLike = input.liquidityUsd > 0 && input.vol10Usd / input.liquidityUsd > 2;
-  // Fluxo exige amplitude ≤4 por definição: janela rápida só existe
-  // em nascimento (ou verdict pass, onde veto de volume não se aplica).
-  // Nascimento sem 8 candles tem amplitude=0: |chgM5| é o proxy de
-  // oscilação (gate nascimento já exige vol/txns/buy-ratio vivos).
-  const fastWindow =
-    ((input.amplitudePct ?? 0) >= 8 &&
-      input.volAccel3m != null && input.volAccel3m >= 0.7) ||
-    (input.profile === "nascimento" &&
-      Math.abs(input.priceChangeM5Pct ?? 0) >= 8);
+  const janelaRapida = fastWindow(input);
   if (volumeProfile && input.organicScore == null)
     return "audit_indisponivel_perfil_volume";
-  if (volumeProfile && washLike && input.organicScore != null && input.organicScore < 10 && !fastWindow)
+  if (volumeProfile && washLike && input.organicScore != null && input.organicScore < 10 && !janelaRapida)
     return "organic_zero_mais_wash_sem_janela_rapida";
   return null;
 }
