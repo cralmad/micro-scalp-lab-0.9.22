@@ -1242,7 +1242,10 @@ export async function runScannerShadow(
     if ((token.verdict?.metrics.candles ?? 0) === 0) risk.lotSol = Math.min(risk.lotSol, (cfg.baseLotSol ?? 0.05) * 0.5);
     const rentEstSol = token.mint.endsWith("pump") ||
       auth.program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" ? 0.000767 : 0.002039;
-    const fixedCostSol = rentEstSol + 0.00004;
+    // Rent SPL 0,002039 exige folga: Skill Pad tiro6 TP decisão
+    // +3,47% virou quote +1,09% (slippage) e auditado -0,00136.
+    // Alvo bruto >=1,6x custo fixo p/ rent alto; pump/2022 segue 1,0x.
+    const fixedCostSol = (rentEstSol + 0.00004) * (rentEstSol > 0.001 ? 1.6 : 1);
     const tpRiskMultPre = risk.tier === "extremo" ? 0.45 : risk.tier === "alto" ? 0.6 : 1;
     const targetGrossSol = risk.lotSol * (tpProfilePct * tpRiskMultPre) / 100;
     // Lote mínimo econômico: se falta pouco (<=25% do lote do tier e

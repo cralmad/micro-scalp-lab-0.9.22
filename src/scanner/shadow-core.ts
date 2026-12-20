@@ -449,7 +449,10 @@ export function lastSwapGate(input: LastSwapGateInput): LastSwapGateResult {
     return { pass: false, reason: "swap_futuro", divergencePct, ageMs };
   if ((input.swap.volumeUsd ?? 0) < 50)
     return { pass: false, reason: `swap_volume_baixo_${Math.round(input.swap.volumeUsd ?? 0)}usd`, divergencePct, ageMs };
-  if (ageMs > maxAge)
+  // Swap 31-37s com divergência ~0,1-0,6% é preço confirmado, não
+  // defasado (PEPEMAS tiro6: 2 rejeições swap_velho div<1%): idade
+  // só reprova se preço andou ou passou de 60s.
+  if (ageMs > maxAge && !(ageMs <= 60_000 && divergencePct <= 1))
     return { pass: false, reason: `swap_velho_${Math.round(ageMs / 1000)}s`, divergencePct, ageMs };
   if (divergencePct > maxDiv)
     return { pass: false, reason: `divergencia_${divergencePct.toFixed(2)}pct`, divergencePct, ageMs };
