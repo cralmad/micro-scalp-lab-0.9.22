@@ -16,6 +16,10 @@ import {
   slByAmplitude,
   trapVeto,
   cheapScore,
+  rentEstSolForMint,
+  fixedCostWithAtaCloseSol,
+  shouldCloseAtaAfterSell,
+  ataClosePnlAdjustmentSol,
 } from "../src/scanner/shadow-core.ts";
 
 const now = 1_700_000_000_000;
@@ -274,3 +278,23 @@ assert.equal(alternativeProfile({ ...baseMetrics, trend15Pct: null }), null);
 
 assert.ok(nascimentoProfile({ volumeM5Usd: 52_000, buysM5: 1083, sellsM5: 742, priceChangeM5Pct: -19 }, 16_600));
 assert.ok(!nascimentoProfile({ volumeM5Usd: 2_000, buysM5: 20, sellsM5: 10, priceChangeM5Pct: 5 }, 16_600));
+
+// Close de ATA (replay 2026-12-20): rent recuperável, não afundado.
+assert.equal(rentEstSolForMint("abcPUMP".toLowerCase() + "pump"), 0.000767);
+assert.equal(rentEstSolForMint("mintSPL", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"), 0.002039);
+assert.equal(rentEstSolForMint("mint22", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), 0.000767);
+// Custo fixo do ciclo com close << rent cheio, mas não é grátis.
+assert.ok(fixedCostWithAtaCloseSol(0.000767) < 0.0002);
+assert.ok(fixedCostWithAtaCloseSol(0.002039) > fixedCostWithAtaCloseSol(0.000767));
+// Venda total confirmada fecha; parcial/abandonada/falha não fecha.
+assert.equal(shouldCloseAtaAfterSell({ sellOk: true }), true);
+assert.equal(shouldCloseAtaAfterSell({ sellOk: true, remainingRaw: 0n }), true);
+assert.equal(shouldCloseAtaAfterSell({ sellOk: true, remainingRaw: 5n }), false);
+assert.equal(shouldCloseAtaAfterSell({ sellOk: true, abandoned: true }), false);
+assert.equal(shouldCloseAtaAfterSell({ sellOk: false }), false);
+// PnL: live soma recuperação (rent já no buyCost); dry líquido = -fee
+// (rent pago no ciclo e recuperado se cancelam; reentrada recria ATA
+// e paga rent de novo — custo por ciclo, não rent grátis).
+assert.ok(Math.abs(ataClosePnlAdjustmentSol({ rentRecoveredSol: 0.000767, rentEstSol: 0.000767, dryRun: false }) - 0.000757) < 1e-9);
+assert.ok(Math.abs(ataClosePnlAdjustmentSol({ rentRecoveredSol: 0.000767, rentEstSol: 0.000767, dryRun: true }) + 0.00001) < 1e-9);
+console.log("ata-close regressao ok");

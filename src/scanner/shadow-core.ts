@@ -788,3 +788,64 @@ export function nascimentoProfile(flow: {
     buys / Math.max(1, txns) >= 0.52 && chg >= -30 && chg <= 40 &&
     Math.abs(chg) >= 3; // oscilação mínima: FRONTIER ampl 0,4% não é oportunidade (Adriano)
 }
+
+/**
+ * Rent ATA por programa do mint. Pump/Token-2022: conta menor
+ * (0,000767); SPL clássico: 0,002039.
+ */
+export function rentEstSolForMint(mint: string, program?: string | null): number {
+  return mint.endsWith("pump") ||
+    program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    ? 0.000767
+    : 0.002039;
+}
+
+/** Fee estimada da tx de close da ATA. */
+export const ATA_CLOSE_FEE_SOL = 0.00001;
+
+/**
+ * Custo fixo por ciclo compra→venda→close ATA. Rent NÃO é custo
+ * afundado: pago na compra (ATA criada/recriada a cada ciclo, incl.
+ * reentrada no mesmo mint) e recuperado no close após venda total.
+ * Custo real = fees (compra+venda+close ≈ 0,00005) + perda esperada
+ * se o close falhar/posição abandonada (10% do rent como buffer).
+ * Sem close, era rent cheio + fees — gate econômico e auditoria
+ * tratavam rent como perdido (replay 2026-12-20: 43 trades/21 mints,
+ * rent recuperável mudava o sinal do fluxo-only).
+ */
+export function fixedCostWithAtaCloseSol(rentEstSol: number): number {
+  return 0.00005 + 0.1 * rentEstSol;
+}
+
+/**
+ * Só fecha ATA após venda TOTAL confirmada. Venda parcial, falha ou
+ * posição abandonada (saldo preso) NÃO fecha: ATA com saldo não pode
+ * fechar on-chain e forçar close esconderia a posição.
+ */
+export function shouldCloseAtaAfterSell(opts: {
+  sellOk: boolean;
+  abandoned?: boolean;
+  /** Saldo raw restante conhecido; >0 = parcial. */
+  remainingRaw?: bigint | null;
+}): boolean {
+  if (!opts.sellOk || opts.abandoned) return false;
+  if (opts.remainingRaw != null && opts.remainingRaw > 0n) return false;
+  return true;
+}
+
+/**
+ * Ajuste de PnL do close: live real soma rent recuperado (já estava
+ * no buyCost quando a ATA foi criada; se existia antes, é recuperação
+ * de rent antigo — SOL real de qualquer forma) menos fee do close.
+ * Dry-run: quote não incluiu rent em nenhum lado, então recuperação
+ * simulada líquida = rent recuperado − rent pago no ciclo − fee.
+ */
+export function ataClosePnlAdjustmentSol(opts: {
+  rentRecoveredSol: number;
+  rentEstSol: number;
+  dryRun: boolean;
+}): number {
+  return opts.dryRun
+    ? opts.rentRecoveredSol - opts.rentEstSol - ATA_CLOSE_FEE_SOL
+    : opts.rentRecoveredSol - ATA_CLOSE_FEE_SOL;
+}

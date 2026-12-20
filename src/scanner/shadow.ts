@@ -14,6 +14,7 @@ import {
 } from "../signals/opportunity.js";
 import { fetchWithTimeout, sleep } from "../market/http-retry.js";
 import { executeLiveSwap, walletMintBalanceRaw } from "../execution/live.js";
+import { closeEmptyMintAta } from "../execution/ata-close.js";
 import { appConfig } from "../config.js";
 import {
   RateBudget,
@@ -26,6 +27,10 @@ import {
   candlesFromGecko,
   classifyWatchState,
   evictionReason,
+  rentEstSolForMint,
+  fixedCostWithAtaCloseSol,
+  shouldCloseAtaAfterSell,
+  ataClosePnlAdjustmentSol,
   fastWindow,
   lastSwapFromGecko,
   lastSwapGate,
@@ -204,6 +209,8 @@ export async function runScannerShadow(
     samples: { t: number; pnl: number }[]; extendedMin: number; tokensRaw?: string; buyCostSol?: number; entryLiquiditySource?: string;
     /** Saldo raw do mint ANTES da compra: baseline p/ resolver tokensRaw por delta. */
     balBeforeRaw?: string; liveDryRun?: boolean;
+    /** Rent ATA estimado do ciclo (pago na compra, recuperado no close). */
+    rentEstSol?: number; ataExistedBefore?: boolean;
   }
   const slots = new Map<string, Slot>();
   /** TPs por mint na rodada: janela exaurida após repetição. */
@@ -401,7 +408,17 @@ export async function runScannerShadow(
                 signature: sell.signature, dryRun: sell.dryRun, error: sell.error,
                 pnlRealSol, buyCostSol: slot.buyCostSol, sellNetSol: sell.fill?.costSol,
               });
-              if (sell.ok) return;
+              if (sell.ok && shouldCloseAtaAfterSell({ sellOk: sell.ok })) {
+                const adj = await closeAtaAfterSell({
+                  symbol: slot.symbol, mint: slot.mint,
+                  dryRun: !!sell.dryRun,
+                  rentEstSol: slot.rentEstSol ?? rentEstSolForMint(slot.mint),
+                  pnlRealSol,
+                });
+                summary.slotPnlSimSol += adj;
+                summary.slotPnlMetaSol += adj;
+                return;
+              }
             } catch (err) {
               journal("live_sell_failed", { symbol: slot.symbol, mint: slot.mint, reason, attempt, error: String(err) });
             }
@@ -459,6 +476,63 @@ export async function runScannerShadow(
       recentEvents.push(row);
       if (recentEvents.length > 300) recentEvents.splice(0, recentEvents.length - 300);
     }
+  };
+  /**
+   * Fecha ATA vazia após venda TOTAL confirmada, recuperando o rent
+   * do ciclo (replay 2026-12-20: rent afundado mudava o sinal do
+   * fluxo-only). Não bloqueia slot: roda dentro da promise da venda,
+   * com retry; falha registra evento e segue. Parcial/abandonada não
+   * fecha (shouldCloseAtaAfterSell + closeEmptyMintAta recusa saldo).
+   * Dry-run: simula no journal com rent estimado do programa.
+   * Retorna ajuste de PnL (recuperação líquida) p/ summary/meta.
+   */
+  const closeAtaAfterSell = async (opts: {
+    symbol: string; mint: string; dryRun: boolean;
+    rentEstSol: number; pnlRealSol: number | null;
+  }): Promise<number> => {
+    if (opts.dryRun) {
+      const rentRecoveredSol = opts.rentEstSol;
+      const pnlAdjustmentSol = ataClosePnlAdjustmentSol({
+        rentRecoveredSol, rentEstSol: opts.rentEstSol, dryRun: true,
+      });
+      journal("ata_close", {
+        symbol: opts.symbol, mint: opts.mint, dryRun: true, simulated: true,
+        rentRecoveredSol, pnlAdjustmentSol,
+        pnlRealSolComClose: opts.pnlRealSol != null
+          ? opts.pnlRealSol + rentRecoveredSol : null,
+      });
+      return pnlAdjustmentSol;
+    }
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await closeEmptyMintAta({ mint: opts.mint, dryRun: false });
+        if (res.ok && !res.skipped) {
+          const pnlAdjustmentSol = ataClosePnlAdjustmentSol({
+            rentRecoveredSol: res.rentRecoveredSol,
+            rentEstSol: opts.rentEstSol, dryRun: false,
+          });
+          journal("ata_close", {
+            symbol: opts.symbol, mint: opts.mint, dryRun: false, attempt,
+            signature: res.signature, rentRecoveredSol: res.rentRecoveredSol,
+            pnlAdjustmentSol,
+            pnlRealSolComClose: opts.pnlRealSol != null
+              ? opts.pnlRealSol + pnlAdjustmentSol : null,
+            detail: res.detail,
+          });
+          return pnlAdjustmentSol;
+        }
+        journal(res.skipped ? "ata_close_skipped" : "ata_close_failed", {
+          symbol: opts.symbol, mint: opts.mint, attempt, detail: res.detail,
+        });
+        if (res.skipped) return 0; // saldo restante/sem ATA: não força
+      } catch (err) {
+        journal("ata_close_failed", {
+          symbol: opts.symbol, mint: opts.mint, attempt, error: String(err),
+        });
+      }
+      await sleep(attempt * 3_000);
+    }
+    return 0;
   };
   /** Estado ao vivo p/ UI (data-scanner-shadow/state.json), ~1x/2s. */
   let lastStateAtMs = 0;
@@ -1257,12 +1331,12 @@ export async function runScannerShadow(
     // do lote base (R13: DECLAUDE/RENTR nascimento sem candle lote
     // 0,041/0,05, SL piso, saídas -7,3%/-4,8% decisão).
     if ((token.verdict?.metrics.candles ?? 0) === 0) risk.lotSol = Math.min(risk.lotSol, (cfg.baseLotSol ?? 0.05) * 0.5);
-    const rentEstSol = token.mint.endsWith("pump") ||
-      auth.program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" ? 0.000767 : 0.002039;
-    // Rent SPL 0,002039 exige folga: Skill Pad tiro6 TP decisão
-    // +3,47% virou quote +1,09% (slippage) e auditado -0,00136.
-    // Alvo bruto >=1,6x custo fixo p/ rent alto; pump/2022 segue 1,0x.
-    const fixedCostSol = (rentEstSol + 0.00004) * (rentEstSol > 0.001 ? 1.6 : 1);
+    const rentEstSol = rentEstSolForMint(token.mint, auth.program);
+    // Close de ATA após venda total recupera o rent: custo fixo do
+    // ciclo = fees + buffer de falha do close, não rent cheio
+    // (replay 2026-12-20). Reentrada recria ATA e paga rent de novo,
+    // recuperado no close seguinte — custo por ciclo, não grátis.
+    const fixedCostSol = fixedCostWithAtaCloseSol(rentEstSol);
     const tpRiskMultPre = risk.tier === "extremo" ? 0.6 : risk.tier === "alto" ? 0.6 : 1;
     const targetGrossSol = risk.lotSol * (tpProfilePct * tpRiskMultPre) / 100;
     // Lote mínimo econômico: se falta pouco (<=25% do lote do tier e
@@ -1299,6 +1373,7 @@ export async function runScannerShadow(
     let liveDryRun: boolean | undefined;
     let entryPriceUsd = swap.priceUsd;
     let buyCostSol: number | undefined;
+    let ataExistedBefore: boolean | undefined;
     if (cfg.live) {
       if (process.env.SCANNER_LIVE_CONFIRM !== "1") {
         journal("live_blocked", { symbol: token.symbol, mint: token.mint, reason: "SCANNER_LIVE_CONFIRM!=1" });
@@ -1316,6 +1391,7 @@ export async function runScannerShadow(
         token.cooldownUntilMs = Date.now() + 5 * 60_000; entriesInFlight--; return;
       }
       liveDryRun = buy.dryRun;
+      ataExistedBefore = buy.ataExistedBefore;
       // Baseline pré-compra vem do executor: se o fill vier sem tokensRaw
       // válido, o amount da venda sai do delta on-chain, nunca do saldo inteiro.
       balBeforeRaw = buy.balBeforeRaw;
@@ -1339,7 +1415,7 @@ export async function runScannerShadow(
       if (buyCostSol != null && !buy.dryRun && !buy.fill?.costSolIncludesFeesAndRent &&
           buy.ataExistedBefore === false) {
         const { program } = await mintAuthorities(token.mint);
-        const rentSol = program === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" ? 0.000767 : 0.002039;
+        const rentSol = rentEstSolForMint(token.mint, program);
         buyCostSol += rentSol;
         journal("buy_cost_rent_estimado", {
           symbol: token.symbol, mint: token.mint, rentSol, buyCostSol,
@@ -1398,6 +1474,14 @@ export async function runScannerShadow(
           }
           journal(sell.ok ? "live_sell" : "live_sell_failed",
             { symbol: token.symbol, mint: token.mint, reason: "entrada_descartada", dryRun: sell.dryRun, error: sell.error, pnlRealSol });
+          if (sell.ok && shouldCloseAtaAfterSell({ sellOk: sell.ok })) {
+            const adj = await closeAtaAfterSell({
+              symbol: token.symbol, mint: token.mint,
+              dryRun: !!sell.dryRun, rentEstSol, pnlRealSol,
+            });
+            summary.slotPnlSimSol += adj;
+            summary.slotPnlMetaSol += adj;
+          }
           if (!sell.ok && !sell.dryRun) {
             sellAbandoned = true;
             const lossSol = -(buyCostSol ?? risk.lotSol);
@@ -1415,7 +1499,10 @@ export async function runScannerShadow(
     // TP líquido de custos (Adriano): gatilho de preço precisa cobrir
     // overhead real da compra (rent ATA/taxas) + custo estimado da venda,
     // senão TP vira prejuízo (GEN 2026-12-19: +2,22% preço = -0,000254 SOL).
-    const buyOverheadSol = buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : risk.lotSol * 0.016;
+    // Overhead líquido da recuperação esperada do rent no close da
+    // ATA: rent volta após venda total, não é drag do TP.
+    const buyOverheadSol = Math.max(0,
+      (buyCostSol != null ? Math.max(0, buyCostSol - risk.lotSol) : risk.lotSol * 0.016) - rentEstSol);
     const sellCostPct = 0.8 + Math.min(3, (risk.lotSol * solPriceUsd() / Math.max(1, token.liquidityUsd)) * 100);
     const dragPct = (buyOverheadSol / risk.lotSol) * 100 + sellCostPct;
     const tpRiskMult = risk.tier === "extremo" ? 0.6 : risk.tier === "alto" ? 0.6 : 1;
@@ -1425,7 +1512,7 @@ export async function runScannerShadow(
       entryPriceUsd, entryLiquidityUsd: token.liquidityUsd, entryLiquiditySource: token.liquiditySource,
       openedAtMs: Date.now(), tpPct: tpPctNet,
       slPct, risk, samples: [], extendedMin: 0, tokensRaw: liveTokensRaw, buyCostSol,
-      balBeforeRaw, liveDryRun,
+      balBeforeRaw, liveDryRun, rentEstSol, ataExistedBefore,
     });
     summary.slotsOpened++;
     journal("slot_occupied", {
