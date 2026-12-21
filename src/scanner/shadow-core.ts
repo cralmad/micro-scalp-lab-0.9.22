@@ -22,6 +22,10 @@ export interface Candidate {
   pool: string;
   /** Quote do pool: nem toda oportunidade é /SOL (POSEIDON/OPENAI). */
   quoteSymbol?: string;
+  /** Mint do quote (confiança do quote é por mint, símbolo é spoofável). */
+  quoteMint?: string | null;
+  /** Score de confiança da seleção de pool, decomposto (dossiê/journal). */
+  poolScore?: PoolScoreBreakdown;
   priceUsd: number;
   liquidityUsd: number;
   flow: DexFlowStats;
@@ -92,11 +96,168 @@ export function cheapScore(c: {
   return Math.round(score * 10) / 10;
 }
 
+// ------------------------------------------------- seleção de pool anti-wash
+/**
+ * Quote exótico (token qualquer, ex. OPENAI) fabrica liquidez/volume em
+ * USD sem lastro executável: pool EIM1/OPENAI com liq/vol wash ~US$28k
+ * venceu o pool SOL real de US$2,25k no score de atividade e o gatilho
+ * de recuo disparou sobre preço de fachada (2026-12-20). A seleção do
+ * pool MONITORADO (manual + Discovery) pondera liquidez/volume EFETIVOS:
+ * major (SOL/USDC/USDT/WETH/WBTC) vale integral; exótico é descontado
+ * forte e penalizado — wash não vence pool real só por volume fabricado.
+ * Só pool exótico disponível continua elegível, com alerta registrado
+ * (nunca bloqueio da ordem manual).
+ */
+export const MAJOR_QUOTE_MINTS: Record<string, string> = {
+  So11111111111111111111111111111111111111112: "SOL",
+  EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: "USDC",
+  Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: "USDT",
+  "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs": "WETH",
+  "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh": "WBTC",
+  cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij: "cbBTC",
+};
+const MAJOR_QUOTE_SYMBOLS = new Set(["SOL", "USDC", "USDT", "WETH", "ETH", "WBTC", "cbBTC"]);
+/** Desconto de liquidez/volume/txns de quote exótico no score efetivo. */
+export const EXOTIC_QUOTE_FACTOR = 0.1;
+/** Piso de sanidade de liquidez do pool monitorado (alerta, não bloqueio). */
+export const POOL_LIQ_SANITY_FLOOR_USD = 1_000;
+
+export type QuoteTrust = "major" | "exotic" | "unknown";
+
+/** Confiança do quote: por MINT quando conhecido (símbolo é spoofável). */
+export function quoteTrust(
+  quoteMint: string | null | undefined,
+  quoteSymbol: string | null | undefined
+): QuoteTrust {
+  if (quoteMint) return MAJOR_QUOTE_MINTS[quoteMint] ? "major" : "exotic";
+  if (quoteSymbol) return MAJOR_QUOTE_SYMBOLS.has(quoteSymbol) ? "major" : "exotic";
+  return "unknown";
+}
+
+export interface PoolScoreBreakdown {
+  score: number;
+  quoteTrust: QuoteTrust;
+  quoteSymbol: string | null;
+  /** Liquidez/volume após desconto de quote exótico (base do score). */
+  effectiveLiquidityUsd: number;
+  effectiveVolumeM5Usd: number;
+  volLiqRatio: number | null;
+  /** Desvio % do preço vs mediana de referência (null sem referência). */
+  priceDeviationPct: number | null;
+  components: { volume: number; txns: number; liquidity: number };
+  bonuses: { reason: string; points: number }[];
+  penalties: { reason: string; points: number }[];
+  alerts: string[];
+}
+
+const r1 = (n: number) => Math.round(n * 10) / 10;
+
+/**
+ * Score de seleção do pool monitorado, decomposto p/ dossiê/journal.
+ * Mesma base de atividade (vol 55/txns 25/liq 20 em log), mas sobre
+ * valores EFETIVOS (exótico descontado), com penalidades de wash
+ * (vol/liq), desvio de preço vs mediana e mint como quote.
+ */
+export function poolSelectionScore(c: {
+  liquidityUsd: number;
+  volumeM5Usd: number | null;
+  buysM5: number | null;
+  sellsM5: number | null;
+  quoteMint?: string | null;
+  quoteSymbol?: string | null;
+  mintSide?: "base" | "quote";
+  priceUsd?: number | null;
+  /** Mediana de preço dos candidatos (majors quando houver). */
+  medianPriceUsd?: number | null;
+}): PoolScoreBreakdown {
+  const trust = quoteTrust(c.quoteMint, c.quoteSymbol);
+  const factor = trust === "exotic" ? EXOTIC_QUOTE_FACTOR : 1;
+  const liqRaw = Math.max(0, c.liquidityUsd);
+  const volRaw = Math.max(0, c.volumeM5Usd ?? 0);
+  const txnsRaw = Math.max(0, (c.buysM5 ?? 0) + (c.sellsM5 ?? 0));
+  const liq = liqRaw * factor;
+  const vol = volRaw * factor;
+  const txns = txnsRaw * (trust === "exotic" ? 0.25 : 1);
+  const components = {
+    volume: r1(55 * Math.min(1, Math.log10(1 + vol) / Math.log10(1 + 60_000))),
+    txns: r1(25 * Math.min(1, Math.log10(1 + txns) / Math.log10(1 + 400))),
+    liquidity: r1(20 * Math.min(1, Math.log10(1 + liq) / Math.log10(1 + 150_000))),
+  };
+  let score = components.volume + components.txns + components.liquidity;
+  const bonuses: PoolScoreBreakdown["bonuses"] = [];
+  const penalties: PoolScoreBreakdown["penalties"] = [];
+  const alerts: string[] = [];
+  const isSol = c.quoteMint
+    ? MAJOR_QUOTE_MINTS[c.quoteMint] === "SOL"
+    : c.quoteSymbol === "SOL";
+  if (isSol) bonuses.push({ reason: "quote_sol", points: 5 });
+  else if (trust === "major") bonuses.push({ reason: "quote_major", points: 2 });
+  if (trust === "exotic") {
+    penalties.push({ reason: "quote_exotico_desconto_90pct_e_penalidade", points: 12 });
+    alerts.push(`quote_exotico_${c.quoteSymbol ?? "desconhecido"}`);
+  }
+  if (trust === "unknown") penalties.push({ reason: "quote_desconhecido", points: 6 });
+  // Volume de 5min maior que a liquidez inteira = wash, não atividade:
+  // penaliza em vez de premiar (vale p/ qualquer quote).
+  const volLiqRatio = liqRaw > 0 ? volRaw / liqRaw : null;
+  if (volLiqRatio != null && volLiqRatio > 1) {
+    penalties.push({
+      reason: `volume_desproporcional_liquidez_${r1(volLiqRatio)}x`,
+      points: r1(Math.min(25, 8 + (volLiqRatio - 1) * 8)),
+    });
+    alerts.push("volume_desproporcional_liquidez");
+  }
+  // Sanidade de preço vs mediana dos candidatos/majors.
+  let priceDeviationPct: number | null = null;
+  if (c.priceUsd && c.priceUsd > 0 && c.medianPriceUsd && c.medianPriceUsd > 0) {
+    priceDeviationPct = r1(Math.abs(c.priceUsd / c.medianPriceUsd - 1) * 100);
+    if (priceDeviationPct > 25) {
+      const ratio = Math.max(c.priceUsd / c.medianPriceUsd, c.medianPriceUsd / c.priceUsd);
+      penalties.push({
+        reason: `preco_desvia_${priceDeviationPct}pct_da_mediana`,
+        points: r1(Math.min(35, 25 * Math.log2(ratio))),
+      });
+      alerts.push("preco_desvia_mediana_candidatos");
+    }
+  }
+  if (c.mintSide === "quote")
+    penalties.push({ reason: "mint_como_quote_preco_invertido", points: 10 });
+  if (!(c.priceUsd && c.priceUsd > 0))
+    penalties.push({ reason: "sem_preco", points: 50 });
+  if (liqRaw > 0 && liqRaw < POOL_LIQ_SANITY_FLOOR_USD)
+    alerts.push(`liquidez_abaixo_piso_sanidade_$${Math.round(liqRaw)}`);
+  for (const b of bonuses) score += b.points;
+  for (const p of penalties) score -= p.points;
+  return {
+    score: r1(score), quoteTrust: trust, quoteSymbol: c.quoteSymbol ?? null,
+    effectiveLiquidityUsd: Math.round(liq), effectiveVolumeM5Usd: Math.round(vol),
+    volLiqRatio: volLiqRatio != null ? r1(volLiqRatio) : null,
+    priceDeviationPct, components, bonuses, penalties, alerts,
+  };
+}
+
+/**
+ * Mediana de referência p/ sanidade de preço: majors precificados quando
+ * houver (preço de fachada não contamina a referência), senão todos.
+ */
+export function medianReferencePrice(
+  cands: { priceUsd: number | null; quoteMint?: string | null; quoteSymbol?: string | null }[]
+): number | null {
+  const priced = cands.filter((c) => c.priceUsd && c.priceUsd > 0);
+  const majors = priced.filter((c) => quoteTrust(c.quoteMint, c.quoteSymbol) === "major");
+  const ref = (majors.length ? majors : priced)
+    .map((c) => c.priceUsd as number)
+    .sort((a, b) => a - b);
+  if (!ref.length) return null;
+  const mid = Math.floor(ref.length / 2);
+  return ref.length % 2 ? ref[mid]! : (ref[mid - 1]! + ref[mid]!) / 2;
+}
+
 interface DexPair {
   chainId?: string;
   pairAddress?: string;
   baseToken?: { address?: string; symbol?: string };
-  quoteToken?: { symbol?: string };
+  quoteToken?: { address?: string; symbol?: string };
   priceUsd?: string | number;
   liquidity?: { usd?: number };
   volume?: { m5?: number; h1?: number };
@@ -114,16 +275,59 @@ const numOrNull = (v: unknown): number | null => {
 };
 
 /**
+ * Melhor pool por mint pelo score de CONFIANÇA (atividade efetiva):
+ * volume cru escolhia pool wash de quote exótico (EIM1/OPENAI) e, antes,
+ * liquidez crua escolhia pool morto. Filtros mínimos valem sobre valores
+ * EFETIVOS — liq/vol wash de quote exótico não passam no piso como se
+ * fossem reais. Pool exótico legítimo grande continua elegível.
+ */
+function pickBestPoolPerMint(all: Candidate[]): Candidate[] {
+  const byMint = new Map<string, Candidate[]>();
+  for (const c of all) {
+    const arr = byMint.get(c.mint) ?? [];
+    arr.push(c);
+    byMint.set(c.mint, arr);
+  }
+  const best: Candidate[] = [];
+  for (const cands of byMint.values()) {
+    const median = medianReferencePrice(cands);
+    for (const c of cands)
+      c.poolScore = poolSelectionScore({
+        liquidityUsd: c.liquidityUsd,
+        volumeM5Usd: c.flow.volumeM5Usd,
+        buysM5: c.flow.buysM5, sellsM5: c.flow.sellsM5,
+        quoteMint: c.quoteMint, quoteSymbol: c.quoteSymbol,
+        priceUsd: c.priceUsd, medianPriceUsd: median,
+      });
+    cands.sort((a, b) =>
+      (b.poolScore?.score ?? 0) - (a.poolScore?.score ?? 0) ||
+      b.liquidityUsd - a.liquidityUsd);
+    best.push(cands[0]!);
+  }
+  return best.sort((a, b) => b.cheapScore - a.cheapScore);
+}
+
+/** Filtros mínimos sobre liquidez/volume EFETIVOS (anti-wash exótico). */
+function passesEffectiveFloors(
+  liquidityUsd: number, volumeM5Usd: number | null,
+  quoteMint: string | null | undefined, quoteSymbol: string | null | undefined,
+  opts: { minLiquidityUsd: number; minVolumeM5Usd: number }
+): boolean {
+  const factor = quoteTrust(quoteMint, quoteSymbol) === "exotic" ? EXOTIC_QUOTE_FACTOR : 1;
+  return liquidityUsd * factor >= opts.minLiquidityUsd &&
+    (volumeM5Usd ?? 0) * factor >= opts.minVolumeM5Usd;
+}
+
+/**
  * Converte pares DexScreener em candidatos: só Solana/quote SOL, melhor
- * pool por mint (maior ATIVIDADE/volume m5 — liquidez escolheu pool
- * morto no shadow longo e cegou o verdict), filtros baratos.
+ * pool por mint pelo score de confiança, filtros baratos efetivos.
  */
 export function candidatesFromDexPairs(
   pairs: unknown,
   opts: { minLiquidityUsd: number; minVolumeM5Usd: number; nowMs: number; allowNonSolQuote?: boolean }
 ): Candidate[] {
   if (!Array.isArray(pairs)) return [];
-  const best = new Map<string, Candidate>();
+  const all: Candidate[] = [];
   for (const raw of pairs as DexPair[]) {
     if (raw?.chainId !== "solana") continue;
     // Discovery por boost/profile: só /SOL (par contra mint boostado
@@ -136,7 +340,6 @@ export function candidatesFromDexPairs(
     const priceUsd = Number(raw.priceUsd);
     const liquidityUsd = Number(raw.liquidity?.usd ?? 0);
     if (!mint || !pool || !(priceUsd > 0)) continue;
-    if (liquidityUsd < opts.minLiquidityUsd) continue;
     const flow: DexFlowStats = {
       volumeM5Usd: numOrNull(raw.volume?.m5),
       volumeH1Usd: numOrNull(raw.volume?.h1),
@@ -148,13 +351,15 @@ export function candidatesFromDexPairs(
       priceChangeH1Pct: numOrNull(raw.priceChange?.h1),
       liquidityUsd,
     };
-    if ((flow.volumeM5Usd ?? 0) < opts.minVolumeM5Usd) continue;
+    if (!passesEffectiveFloors(liquidityUsd, flow.volumeM5Usd,
+      raw.quoteToken?.address, raw.quoteToken?.symbol, opts)) continue;
     const cand: Candidate = {
       source: "dex",
       mint,
       symbol: raw.baseToken?.symbol?.trim() || mint.slice(0, 6),
       pool,
       quoteSymbol: raw.quoteToken?.symbol,
+      quoteMint: raw.quoteToken?.address ?? null,
       priceUsd,
       liquidityUsd,
       flow,
@@ -169,16 +374,9 @@ export function candidatesFromDexPairs(
       discoveredAtMs: opts.nowMs,
       lastSeenAtMs: opts.nowMs,
     };
-    const prev = best.get(mint);
-    if (
-      !prev ||
-      (cand.flow.volumeM5Usd ?? 0) > (prev.flow.volumeM5Usd ?? 0) ||
-      ((cand.flow.volumeM5Usd ?? 0) === (prev.flow.volumeM5Usd ?? 0) &&
-        cand.liquidityUsd > prev.liquidityUsd)
-    )
-      best.set(mint, cand);
+    all.push(cand);
   }
-  return [...best.values()].sort((a, b) => b.cheapScore - a.cheapScore);
+  return pickBestPoolPerMint(all);
 }
 
 interface GeckoPool {
@@ -215,7 +413,7 @@ export function candidatesFromGeckoPools(
     (body as { included?: { id?: string; attributes?: Record<string, unknown> }[] })
       ?.included ?? [];
   const tokens = new Map(included.map((t) => [t.id, t.attributes ?? {}]));
-  const best = new Map<string, Candidate>();
+  const all: Candidate[] = [];
   for (const pool of data) {
     const a = pool.attributes ?? {};
     const base = tokens.get(pool.relationships?.base_token?.data?.id);
@@ -228,7 +426,6 @@ export function candidatesFromGeckoPools(
     const priceUsd = Number(a.base_token_price_usd);
     const liquidityUsd = Number(a.reserve_in_usd ?? 0);
     if (!mint || !poolAddress || !(priceUsd > 0)) continue;
-    if (liquidityUsd < opts.minLiquidityUsd) continue;
     const flow: DexFlowStats = {
       volumeM5Usd: numOrNull(a.volume_usd?.m5),
       volumeH1Usd: numOrNull(a.volume_usd?.h1),
@@ -240,13 +437,17 @@ export function candidatesFromGeckoPools(
       priceChangeH1Pct: numOrNull(a.price_change_percentage?.h1),
       liquidityUsd,
     };
-    if ((flow.volumeM5Usd ?? 0) < opts.minVolumeM5Usd) continue;
+    const quoteMint = String(quote?.["address"] ?? "").trim() || null;
+    const quoteSymbol = String(quote?.["symbol"] ?? "SOL");
+    if (!passesEffectiveFloors(liquidityUsd, flow.volumeM5Usd, quoteMint, quoteSymbol, opts))
+      continue;
     const cand: Candidate = {
       source: "gecko",
       mint,
       symbol: String(base?.["symbol"] ?? mint.slice(0, 6)),
       pool: poolAddress,
-      quoteSymbol: String(quote?.["symbol"] ?? "SOL"),
+      quoteSymbol,
+      quoteMint,
       priceUsd,
       liquidityUsd,
       flow,
@@ -261,16 +462,9 @@ export function candidatesFromGeckoPools(
       discoveredAtMs: opts.nowMs,
       lastSeenAtMs: opts.nowMs,
     };
-    const prev = best.get(mint);
-    if (
-      !prev ||
-      (cand.flow.volumeM5Usd ?? 0) > (prev.flow.volumeM5Usd ?? 0) ||
-      ((cand.flow.volumeM5Usd ?? 0) === (prev.flow.volumeM5Usd ?? 0) &&
-        cand.liquidityUsd > prev.liquidityUsd)
-    )
-      best.set(mint, cand);
+    all.push(cand);
   }
-  return [...best.values()].sort((a, b) => b.cheapScore - a.cheapScore);
+  return pickBestPoolPerMint(all);
 }
 
 export function toWatchToken(

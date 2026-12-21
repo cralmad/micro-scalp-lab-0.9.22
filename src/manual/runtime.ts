@@ -275,6 +275,10 @@ interface Slot {
     targetNetSol: number; floorGrossLamports: string;
     lastQuoteNetSol: number | null; sinceMs: number; attempts: number;
   } | null;
+  /** Alertas da seleção do pool monitorado (quote exótico/liq baixa). */
+  poolAlerts?: string[];
+  /** Topo de referência veio de pool trocado/contaminado (dossiê). */
+  peakReferenceContaminated?: boolean;
 }
 
 interface CommandAck {
@@ -512,6 +516,8 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       pendingFillReconcile: s.pendingFillReconcile ?? null,
       lastResidual: s.lastResidual ?? null,
       sellWaitingFloor: s.sellWaitingFloor ?? null,
+      poolAlerts: s.poolAlerts ?? [],
+      peakReferenceContaminated: !!s.peakReferenceContaminated,
       priceDataAgeMs: s.priceChangedAtMs ? now - s.priceChangedAtMs : null,
     };
   }
@@ -1648,17 +1654,44 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
       try {
         const sel = await deps.selectPool(s.mint);
         if (sel.chosen.pool !== s.pool && sel.chosen.priceUsd) {
+          const alerts = sel.alerts ?? sel.chosen.scoreBreakdown?.alerts ?? [];
+          // Topo/recuo de referência medidos no pool antigo: se a 1ª
+          // compra ainda não saiu, recalcula do pool novo (topo de
+          // fachada não pode disparar entrada); em posição, mantém a
+          // referência da última compra e marca o topo contaminado.
+          const peakBefore = s.peakPriceUsd;
+          const peakRecalculated = !s.firstBuyDone;
           d.event("pool_change", {
             from: s.pool, to: sel.chosen.pool, reason: sel.reason,
-            candidates: sel.candidates,
+            fromQuoteSymbol: s.quoteSymbol, toQuoteSymbol: sel.chosen.quoteSymbol,
+            chosenScore: sel.chosen.scoreBreakdown ?? null,
+            alerts, candidates: sel.candidates,
+            triggerImpact: {
+              peakPriceBeforeUsd: peakBefore,
+              peakPriceAfterUsd: peakRecalculated ? sel.chosen.priceUsd : peakBefore,
+              peakRecalculated,
+              peakReferenceContaminated: !peakRecalculated,
+              note: peakRecalculated
+                ? "topo/recuo da 1ª compra recalculados do pool novo"
+                : "em posição: recompra segue desde a última compra; topo antigo marcado contaminado",
+            },
           });
+          if (alerts.length)
+            d.event("alerta_selecao_pool", { pool: sel.chosen.pool, alerts, reason: sel.reason });
           s.pool = sel.chosen.pool;
+          s.poolAlerts = alerts;
+          if (peakRecalculated) s.peakPriceUsd = sel.chosen.priceUsd;
+          else s.peakReferenceContaminated = true;
           s.poolLiquidityByPool = Object.fromEntries(
             sel.candidates.map((c) => [c.pool, c.liquidityUsd]));
           s.quoteSymbol = sel.chosen.quoteSymbol;
           s.lastPriceUsd = sel.chosen.priceUsd;
+          s.lastLiquidityUsd = sel.chosen.liquidityUsd;
           s.deadPolls = 0;
-          d.update({ pool: { ...sel.chosen }, poolCandidates: sel.candidates });
+          d.update({
+            pool: { ...sel.chosen, selectionReason: sel.reason, alerts },
+            poolCandidates: sel.candidates,
+          });
         }
       } catch (err) {
         d.event("pool_reselect_falhou", { error: String(err) });
@@ -2038,6 +2071,8 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         sel.candidates.map((c) => [c.pool, c.liquidityUsd])),
       priceChangedAtMs: Date.now(), lastRouteAlert: null,
       lastDivergence: null, dataDegradation: null, lastRiskMaterial: null,
+      poolAlerts: sel.alerts ?? sel.chosen.scoreBreakdown?.alerts ?? [],
+      peakReferenceContaminated: false,
     };
     if (watchWallet) {
       const sigs0 = await deps.walletSignatures(watchWallet, 1).catch(() => []);
@@ -2047,7 +2082,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     const d = Dossier.create(dataDir, {
       id, mint: params.mint, symbol: slot.symbol, mode: opts.mode,
       status: slot.status, params: { ...params },
-      pool: { ...sel.chosen, selectionReason: sel.reason },
+      pool: { ...sel.chosen, selectionReason: sel.reason, alerts: slot.poolAlerts },
       poolCandidates: sel.candidates,
       token: {
         decimals, program: info?.program ?? null,
@@ -2066,6 +2101,7 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
     d.event("oportunidade_criada", {
       params, poolChosen: sel.chosen, poolCandidates: sel.candidates,
       selectionReason: sel.reason, poolErrors: sel.errors,
+      poolAlerts: slot.poolAlerts, medianPriceUsd: sel.medianPriceUsd ?? null,
       audit: audit ? { ...audit, raw: audit.raw } : null,
       mintInfo: info, riskFlags: flags, needsRiskConfirmation: needsConfirm,
       adopted: adopted ? { ...adopted, raw: adopted.raw.toString() } : null,
@@ -2077,6 +2113,11 @@ export async function runManual(opts: ManualRuntimeOpts): Promise<void> {
         exposure: "sem limite de tempo",
       },
     });
+    if (slot.poolAlerts?.length)
+      d.event("alerta_selecao_pool", {
+        pool: sel.chosen.pool, alerts: slot.poolAlerts, reason: sel.reason,
+        note: "alerta/registro — não bloqueia a ordem manual",
+      });
     d.snapshot({
       kind: "abertura", status: slot.status, priceUsd: slot.lastPriceUsd,
       liquidityUsd: slot.lastLiquidityUsd, pool: slot.pool,

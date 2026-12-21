@@ -20,6 +20,7 @@ import {
   clearAutoHistoryOffline, clearManualHistoryOffline,
 } from "../src/manual/history.ts";
 import { runManual } from "../src/manual/runtime.ts";
+import { rankPoolCandidates } from "../src/manual/market.ts";
 import { writeFileAtomicSync } from "../src/fs-atomic.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -927,3 +928,57 @@ assert.ok(dossierDirs().length >= 4, "dossiês em disco");
 }
 
 console.log("smoke:manual OK", { dossiers: dossierDirs().length, datasetRows: rows.length, dataDir });
+
+// Seleção de pool anti-wash quote exótico (EIM1/OPENAI live 2026-12-20).
+{
+  const mk = (over) => ({
+    pool: "p", dexId: "raydium", source: "gecko", baseMint: "mintEim",
+    quoteMint: null, symbol: "EIM1", quoteSymbol: "SOL", mintSide: "base",
+    priceUsd: 0.000103, liquidityUsd: 2_250, reserveBase: null, reserveQuote: null,
+    flow: { volumeM5Usd: 3_028, volumeH1Usd: 3_062, buysM5: 13, sellsM5: 53,
+      buysH1: 20, sellsH1: 53, priceChangeM5Pct: -23, priceChangeH1Pct: -7,
+      liquidityUsd: 2_250 },
+    poolCreatedAtMs: null, ...over,
+  });
+  const ranked = rankPoolCandidates([
+    mk({ pool: "poolOpenaiWash", quoteMint: "mintOpenaiFake", quoteSymbol: "OPENAI",
+      priceUsd: 0.00011, liquidityUsd: 28_446,
+      flow: { volumeM5Usd: 27_045, volumeH1Usd: 60_000, buysM5: 300, sellsM5: 280,
+        buysH1: 900, sellsH1: 850, priceChangeM5Pct: -5, priceChangeH1Pct: 10,
+        liquidityUsd: 28_446 } }),
+    mk({ pool: "poolSolReal",
+      quoteMint: "So11111111111111111111111111111111111111112" }),
+  ]);
+  assert.equal(ranked[0].pool, "poolSolReal", "wash OPENAI não vence SOL real");
+  const wash = ranked.find((c) => c.pool === "poolOpenaiWash");
+  assert.equal(wash.scoreBreakdown.quoteTrust, "exotic");
+  assert.ok(wash.scoreBreakdown.effectiveLiquidityUsd <= 2_845, "liq efetiva descontada 90%");
+  assert.ok(wash.scoreBreakdown.penalties.some((p) => p.reason.includes("quote_exotico")));
+  assert.ok(wash.scoreBreakdown.alerts.some((a) => a.includes("quote_exotico")));
+  // Só pool exótico disponível: escolhido (1º) com alerta, sem bloqueio.
+  const onlyExotic = rankPoolCandidates([
+    mk({ pool: "poolOpenaiWash", quoteMint: "mintOpenaiFake", quoteSymbol: "OPENAI",
+      priceUsd: 0.00011, liquidityUsd: 479,
+      flow: { volumeM5Usd: 449, volumeH1Usd: 449, buysM5: 97, sellsM5: 95,
+        buysH1: 97, sellsH1: 95, priceChangeM5Pct: 49, priceChangeH1Pct: 49,
+        liquidityUsd: 479 } }),
+  ]);
+  assert.equal(onlyExotic[0].pool, "poolOpenaiWash", "só exótico: elegível");
+  assert.ok(onlyExotic[0].scoreBreakdown.alerts.some((a) => a.includes("quote_exotico")));
+  assert.ok(onlyExotic[0].scoreBreakdown.alerts.some((a) => a.includes("liquidez_abaixo_piso")),
+    "liq US$479 abaixo do piso de sanidade alerta");
+  // Preço de fachada desviando da mediana major: penalizado e alertado.
+  const deviant = rankPoolCandidates([
+    mk({ pool: "poolSolReal", quoteMint: "So11111111111111111111111111111111111111112" }),
+    mk({ pool: "poolPrecoFalso", quoteMint: "mintExotic", quoteSymbol: "EXOTIC",
+      priceUsd: 0.0005, liquidityUsd: 50_000,
+      flow: { volumeM5Usd: 40_000, volumeH1Usd: 90_000, buysM5: 400, sellsM5: 380,
+        buysH1: 1200, sellsH1: 1100, priceChangeM5Pct: 5, priceChangeH1Pct: 20,
+        liquidityUsd: 50_000 } }),
+  ]);
+  const fake = deviant.find((c) => c.pool === "poolPrecoFalso");
+  assert.ok(fake.scoreBreakdown.priceDeviationPct > 25, "desvio vs mediana registrado");
+  assert.ok(fake.scoreBreakdown.penalties.some((p) => p.reason.includes("preco_desvia")));
+  assert.equal(deviant[0].pool, "poolSolReal", "preço falso não vence pool real");
+  console.log("selecao pool anti-wash manual regressao ok");
+}

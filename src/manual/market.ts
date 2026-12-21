@@ -9,8 +9,9 @@
 import { fetchWithTimeout } from "../market/http-retry.js";
 import { WSOL_MINT } from "../market/resolve-pool.js";
 import {
-  candlesFromGecko, candlesMatchSpot, lastSwapFromGecko, pickCandleSide,
-  type CandleSide, type CandleSidePick,
+  candlesFromGecko, candlesMatchSpot, lastSwapFromGecko, medianReferencePrice,
+  pickCandleSide, poolSelectionScore,
+  type CandleSide, type CandleSidePick, type PoolScoreBreakdown,
 } from "../scanner/shadow-core.js";
 import { fetchJupiterQuoteFull } from "../execution/jupiter-build.js";
 import { getMintBalanceRaw, fetchTxDeltas } from "../execution/sender.js";
@@ -36,8 +37,10 @@ export interface PoolCandidate {
   reserveQuote: number | null;
   flow: DexFlowStats;
   poolCreatedAtMs: number | null;
-  /** Score de atividade usado na escolha (registrado no dossiê). */
+  /** Score de confiança usado na escolha (registrado no dossiê). */
   activityScore: number;
+  /** Decomposição do score: efetivos, penalidades, alertas (dossiê). */
+  scoreBreakdown: PoolScoreBreakdown;
 }
 
 const num = (v: unknown): number | null => {
@@ -45,27 +48,38 @@ const num = (v: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
-function activityScore(c: Omit<PoolCandidate, "activityScore">): number {
-  const vol = Math.max(0, c.flow.volumeM5Usd ?? 0);
-  const txns = Math.max(0, (c.flow.buysM5 ?? 0) + (c.flow.sellsM5 ?? 0));
-  let s =
-    55 * Math.min(1, Math.log10(1 + vol) / Math.log10(1 + 60_000)) +
-    25 * Math.min(1, Math.log10(1 + txns) / Math.log10(1 + 400)) +
-    20 * Math.min(1, Math.log10(1 + Math.max(0, c.liquidityUsd)) / Math.log10(1 + 150_000));
-  if (c.quoteMint === WSOL_MINT || c.quoteSymbol === "SOL") s += 5; // quote SOL preferencial
-  if (c.mintSide === "quote") s -= 10; // preço/candles invertidos: só se não houver base
-  if (!(c.priceUsd && c.priceUsd > 0)) s -= 50;
-  return Math.round(s * 10) / 10;
+type RawPoolCandidate = Omit<PoolCandidate, "activityScore" | "scoreBreakdown">;
+
+/**
+ * Anota candidatos com o score de confiança anti-wash (quote exótico
+ * descontado, vol/liq e desvio vs mediana penalizados) e ordena.
+ * Puro/exportado p/ smoke com fixture EIM1.
+ */
+export function rankPoolCandidates(all: RawPoolCandidate[]): PoolCandidate[] {
+  const median = medianReferencePrice(all);
+  return all
+    .map((c) => {
+      const scoreBreakdown = poolSelectionScore({
+        liquidityUsd: c.liquidityUsd,
+        volumeM5Usd: c.flow.volumeM5Usd,
+        buysM5: c.flow.buysM5, sellsM5: c.flow.sellsM5,
+        quoteMint: c.quoteMint, quoteSymbol: c.quoteSymbol,
+        mintSide: c.mintSide, priceUsd: c.priceUsd,
+        medianPriceUsd: median,
+      });
+      return { ...c, activityScore: scoreBreakdown.score, scoreBreakdown };
+    })
+    .sort((a, b) => b.activityScore - a.activityScore || b.liquidityUsd - a.liquidityUsd);
 }
 
-async function dexCandidates(mint: string): Promise<PoolCandidate[]> {
+async function dexCandidates(mint: string): Promise<RawPoolCandidate[]> {
   const res = await fetchWithTimeout(`${DEX}/latest/dex/tokens/${mint}`, {
     headers: { accept: "application/json" },
   });
   if (!res.ok) throw new Error(`DexScreener HTTP ${res.status}`);
   const body: any = await res.json();
   const pairs: any[] = body.pairs ?? (body.pair ? [body.pair] : []);
-  const out: PoolCandidate[] = [];
+  const out: RawPoolCandidate[] = [];
   for (const p of pairs) {
     if (p?.chainId !== "solana" || !p.pairAddress) continue;
     const baseMint = p.baseToken?.address ?? null;
@@ -75,7 +89,7 @@ async function dexCandidates(mint: string): Promise<PoolCandidate[]> {
     const liquidityUsd = num(p.liquidity?.usd) ?? 0;
     // priceUsd do Dex é do BASE; mint como quote não tem preço direto aqui.
     const priceUsd = mintSide === "base" ? num(p.priceUsd) : null;
-    const c: Omit<PoolCandidate, "activityScore"> = {
+    const c: RawPoolCandidate = {
       pool: p.pairAddress, dexId: p.dexId ?? "unknown", source: "dex",
       baseMint, quoteMint,
       symbol: (mintSide === "base" ? p.baseToken?.symbol : p.quoteToken?.symbol) ?? mint.slice(0, 6),
@@ -91,12 +105,12 @@ async function dexCandidates(mint: string): Promise<PoolCandidate[]> {
       },
       poolCreatedAtMs: num(p.pairCreatedAt),
     };
-    out.push({ ...c, activityScore: activityScore(c) });
+    out.push(c);
   }
   return out;
 }
 
-async function geckoCandidates(mint: string): Promise<PoolCandidate[]> {
+async function geckoCandidates(mint: string): Promise<RawPoolCandidate[]> {
   const res = await fetchWithTimeout(
     `${GT}/networks/solana/tokens/${mint}/pools?page=1&include=base_token,quote_token`,
     { headers: { accept: "application/json" } }
@@ -106,7 +120,7 @@ async function geckoCandidates(mint: string): Promise<PoolCandidate[]> {
   const included = new Map<string, any>(
     (body.included ?? []).map((t: any) => [t.id, t.attributes ?? {}])
   );
-  const out: PoolCandidate[] = [];
+  const out: RawPoolCandidate[] = [];
   for (const row of body.data ?? []) {
     const a = row.attributes ?? {};
     const base = included.get(row.relationships?.base_token?.data?.id);
@@ -117,7 +131,7 @@ async function geckoCandidates(mint: string): Promise<PoolCandidate[]> {
     if (!mintSide || !a.address) continue;
     const liquidityUsd = num(a.reserve_in_usd) ?? 0;
     const priceUsd = num(mintSide === "base" ? a.base_token_price_usd : a.quote_token_price_usd);
-    const c: Omit<PoolCandidate, "activityScore"> = {
+    const c: RawPoolCandidate = {
       pool: a.address,
       dexId: row.relationships?.dex?.data?.id ?? "unknown",
       source: "gecko", baseMint, quoteMint,
@@ -135,7 +149,7 @@ async function geckoCandidates(mint: string): Promise<PoolCandidate[]> {
       },
       poolCreatedAtMs: a.pool_created_at ? Date.parse(a.pool_created_at) || null : null,
     };
-    out.push({ ...c, activityScore: activityScore(c) });
+    out.push(c);
   }
   return out;
 }
@@ -145,28 +159,35 @@ export interface PoolSelection {
   candidates: PoolCandidate[];
   reason: string;
   errors: string[];
+  /** Alertas do pool escolhido (quote exótico, liq < piso): registro, nunca bloqueio. */
+  alerts: string[];
+  medianPriceUsd: number | null;
 }
 
-/** Pool canônico por ATIVIDADE (volume/txns), liquidez de suporte, SOL bônus. */
+/**
+ * Pool monitorado pelo score de CONFIANÇA (atividade efetiva anti-wash):
+ * quote major integral, exótico descontado/penalizado, vol/liq e desvio
+ * de preço vs mediana penalizados. Só exótico disponível = escolhido
+ * com alerta, sem bloquear a ordem manual.
+ */
 export async function selectPool(mint: string): Promise<PoolSelection> {
   const errors: string[] = [];
-  const byPool = new Map<string, PoolCandidate>();
-  const all: PoolCandidate[] = [];
+  const raw: RawPoolCandidate[] = [];
   const [dex, gecko] = await Promise.allSettled([dexCandidates(mint), geckoCandidates(mint)]);
-  if (dex.status === "fulfilled") for (const c of dex.value) { byPool.set(c.pool, c); all.push(c); }
+  if (dex.status === "fulfilled") raw.push(...dex.value);
   else errors.push(`dex: ${String(dex.reason)}`);
-  if (gecko.status === "fulfilled")
-    for (const c of gecko.value) {
-      all.push(c);
-      const prev = byPool.get(c.pool);
-      // Mesmo pool nas duas fontes: escolha usa o de maior atividade;
-      // TODOS os candidatos (ambas as fontes) ficam registrados.
-      if (!prev || c.activityScore > prev.activityScore) byPool.set(c.pool, c);
-    }
+  if (gecko.status === "fulfilled") raw.push(...gecko.value);
   else errors.push(`gecko: ${String(gecko.reason)}`);
-  const candidates = all.sort((a, b) => b.activityScore - a.activityScore);
+  // TODOS os candidatos (ambas as fontes) anotados e registrados;
+  // mesmo pool nas duas fontes: escolha usa a leitura de maior score.
+  const candidates = rankPoolCandidates(raw);
+  const byPool = new Map<string, PoolCandidate>();
+  for (const c of candidates) {
+    const prev = byPool.get(c.pool);
+    if (!prev || c.activityScore > prev.activityScore) byPool.set(c.pool, c);
+  }
   const chosen = [...byPool.values()]
-    .sort((a, b) => b.activityScore - a.activityScore)
+    .sort((a, b) => b.activityScore - a.activityScore || b.liquidityUsd - a.liquidityUsd)
     .find((c) => c.priceUsd && c.priceUsd > 0 && c.liquidityUsd > 0);
   if (!chosen)
     throw new Error(
@@ -174,12 +195,21 @@ export async function selectPool(mint: string): Promise<PoolSelection> {
         (errors.length ? ` (${errors.join("; ")})` : "") +
         (candidates.length ? ` — ${candidates.length} pool(s) sem preço/liquidez` : " — mint sem pool conhecido")
     );
+  const b = chosen.scoreBreakdown;
+  const alerts = [...b.alerts];
   return {
-    chosen, candidates, errors,
+    chosen, candidates, errors, alerts,
+    medianPriceUsd: medianReferencePrice(raw),
     reason:
-      `maior atividade (score ${chosen.activityScore}: volM5 $${Math.round(chosen.flow.volumeM5Usd ?? 0)}, ` +
-      `liq $${Math.round(chosen.liquidityUsd)}, quote ${chosen.quoteSymbol ?? "?"}, fonte ${chosen.source}) ` +
-      `entre ${byPool.size} pool(s) / ${candidates.length} candidato(s) Dex+Gecko`,
+      `maior confiança (score ${chosen.activityScore}: volM5 $${Math.round(chosen.flow.volumeM5Usd ?? 0)}` +
+      `→efetivo $${b.effectiveVolumeM5Usd}, liq $${Math.round(chosen.liquidityUsd)}` +
+      `→efetiva $${b.effectiveLiquidityUsd}, quote ${chosen.quoteSymbol ?? "?"} (${b.quoteTrust}), ` +
+      `fonte ${chosen.source}` +
+      (b.penalties.length
+        ? `, penalidades: ${b.penalties.map((p) => `${p.reason} -${p.points}`).join("; ")}`
+        : "") +
+      `) entre ${byPool.size} pool(s) / ${candidates.length} candidato(s) Dex+Gecko` +
+      (alerts.length ? ` — ALERTA: ${alerts.join(", ")}` : ""),
   };
 }
 

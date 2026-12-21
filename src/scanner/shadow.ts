@@ -908,13 +908,13 @@ export async function runScannerShadow(
     });
     const token = watch.get(c.mint);
     if (token && c.pool !== token.pool) {
-      // Pool do token é sticky: só troca p/ pool comprovadamente mais
-      // ativo. Gecko discovery não troca de volta (flip-flop) e Dex não
-      // troca p/ pool de maior liquidez e volume ínfimo (pool morto
-      // cegou FOLIO/TENEO no shadow longo).
-      const newVol = c.flow.volumeM5Usd ?? 0;
-      const curVol = token.flow.volumeM5Usd ?? 0;
-      if (c.source === "gecko" || newVol < curVol) return;
+      // Pool do token é sticky: só troca p/ pool comprovadamente melhor
+      // no score de CONFIANÇA (atividade efetiva anti-wash exótico —
+      // volume cru trocava p/ pool de fachada EIM1/OPENAI). Gecko
+      // discovery não troca de volta (flip-flop).
+      const newScore = c.poolScore?.score ?? 0;
+      const curScore = token.poolScore?.score ?? 0;
+      if (c.source === "gecko" || newScore < curScore) return;
     }
     latestPrice.set(c.mint, c.priceUsd); latestPriceAtMs.set(c.mint, Date.now());
     if (!token) return;
@@ -922,6 +922,12 @@ export async function runScannerShadow(
       journal("pool_change", {
         symbol: token.symbol, mint: token.mint,
         from: token.pool, to: c.pool,
+        fromQuoteSymbol: token.quoteSymbol ?? null, toQuoteSymbol: c.quoteSymbol ?? null,
+        fromPoolScore: token.poolScore ?? null, toPoolScore: c.poolScore ?? null,
+        reason: "score_confianca_maior",
+        // Referências do pool antigo (candles/verdict/picos) descartadas:
+        // gatilho não pode herdar topo/preço de pool de fachada.
+        referencesReset: ["candles", "verdict", "peakLiquidityUsd", "peakCheapScore", "everHot"],
       });
       token.candles = [];
       token.verdict = null;
@@ -941,6 +947,8 @@ export async function runScannerShadow(
     token.symbol = c.symbol;
     token.pool = c.pool;
     token.quoteSymbol = c.quoteSymbol;
+    token.quoteMint = c.quoteMint;
+    token.poolScore = c.poolScore;
     token.priceUsd = c.priceUsd;
     token.liquidityUsd = c.liquidityUsd;
     token.flow = c.flow;

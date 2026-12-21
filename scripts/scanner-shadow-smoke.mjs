@@ -240,8 +240,8 @@ const geckoCands = candidatesFromGeckoPools(
     included: [
       { id: "solana_mintG", attributes: { address: "mintG", symbol: "GGG" } },
       { id: "solana_mintH", attributes: { address: "mintH", symbol: "HHH" } },
-      { id: "solana_wsol", attributes: { address: "wsol", symbol: "SOL" } },
-      { id: "solana_usdc", attributes: { address: "usdc", symbol: "USDC" } },
+      { id: "solana_wsol", attributes: { address: "So11111111111111111111111111111111111111112", symbol: "SOL" } },
+      { id: "solana_usdc", attributes: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC" } },
     ],
   },
   { minLiquidityUsd: 5_000, minVolumeM5Usd: 1_500, nowMs: now }
@@ -373,4 +373,71 @@ console.log("revisao fluxo-only regressao ok");
   assert.ok(slippageBpsForFloor("103000000", floor.floorGrossLamports) < 300,
     "slippage apertado p/ threshold cair no piso");
   console.log("tp piso lucro regressao ok");
+}
+
+// Seleção de pool anti-wash quote exótico (EIM1/OPENAI live 2026-12-20):
+// pool OPENAI liq/vol wash ~US$28k não vence pool SOL real de US$2,25k.
+{
+  const eim = candidatesFromDexPairs(
+    [
+      pair({
+        pairAddress: "poolOpenaiWash",
+        baseToken: { address: "mintEim", symbol: "EIM1" },
+        quoteToken: { address: "mintOpenaiFake", symbol: "OPENAI" },
+        priceUsd: "0.00011", liquidity: { usd: 28_446 },
+        volume: { m5: 27_045, h1: 60_000 },
+        txns: { m5: { buys: 300, sells: 280 }, h1: { buys: 900, sells: 850 } },
+        priceChange: { m5: -5, h1: 10 },
+      }),
+      pair({
+        pairAddress: "poolSolReal",
+        baseToken: { address: "mintEim", symbol: "EIM1" },
+        quoteToken: { address: "So11111111111111111111111111111111111111112", symbol: "SOL" },
+        priceUsd: "0.000103", liquidity: { usd: 2_250 },
+        volume: { m5: 3_028, h1: 3_062 },
+        txns: { m5: { buys: 13, sells: 53 }, h1: { buys: 20, sells: 53 } },
+        priceChange: { m5: -23, h1: -7 },
+      }),
+    ],
+    { minLiquidityUsd: 0, minVolumeM5Usd: 0, nowMs: now, allowNonSolQuote: true }
+  );
+  assert.equal(eim.length, 1);
+  assert.equal(eim[0].pool, "poolSolReal", "wash exótico não vence pool SOL real");
+  assert.equal(eim[0].poolScore.quoteTrust, "major");
+  // Piso efetivo: wash sozinho não passa no piso de liquidez do Discovery
+  // (28k × 0,1 = 2,8k < 5k) — liq fabricada não é liq real.
+  const washOnly = candidatesFromDexPairs(
+    [pair({
+      pairAddress: "poolOpenaiWash",
+      baseToken: { address: "mintEim", symbol: "EIM1" },
+      quoteToken: { address: "mintOpenaiFake", symbol: "OPENAI" },
+      priceUsd: "0.00011", liquidity: { usd: 28_446 },
+      volume: { m5: 27_045, h1: 60_000 },
+    })],
+    { minLiquidityUsd: 5_000, minVolumeM5Usd: 1_500, nowMs: now, allowNonSolQuote: true }
+  );
+  assert.equal(washOnly.length, 0, "piso sobre liquidez efetiva barra wash");
+  // WETH/USDC legítimos continuam elegíveis e vencem exótico maior.
+  const majors = candidatesFromDexPairs(
+    [
+      pair({
+        pairAddress: "poolWeth", baseToken: { address: "mintEthch", symbol: "ETHCH" },
+        quoteToken: { address: "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs", symbol: "WETH" },
+        priceUsd: "0.0002", liquidity: { usd: 32_344 },
+        volume: { m5: 12_786, h1: 206_891 },
+        txns: { m5: { buys: 243, sells: 199 }, h1: { buys: 3406, sells: 2549 } },
+      }),
+      pair({
+        pairAddress: "poolExoticBig", baseToken: { address: "mintEthch", symbol: "ETHCH" },
+        quoteToken: { address: "mintExotic", symbol: "EXOTIC" },
+        priceUsd: "0.00021", liquidity: { usd: 90_000 },
+        volume: { m5: 80_000, h1: 300_000 },
+        txns: { m5: { buys: 500, sells: 450 }, h1: { buys: 2000, sells: 1800 } },
+      }),
+    ],
+    { minLiquidityUsd: 5_000, minVolumeM5Usd: 1_500, nowMs: now, allowNonSolQuote: true }
+  );
+  assert.equal(majors[0].pool, "poolWeth", "WETH legítimo elegível e preferido");
+  assert.equal(majors[0].poolScore.quoteTrust, "major");
+  console.log("selecao pool anti-wash regressao ok");
 }

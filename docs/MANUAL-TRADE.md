@@ -1,8 +1,8 @@
 # Trade manual + dossiê para aprendizado de IA
 
 Entrada manual de oportunidade: o Adriano insere o mint e os parâmetros,
-a feature seleciona o pool canônico (atividade/volume, quote SOL
-preferencial mas não-SOL aceito), executa/monitora e registra **tudo**
+a feature seleciona o pool monitorado pelo score de confiança
+(atividade efetiva anti-wash, ver abaixo), executa/monitora e registra **tudo**
 do início ao fim para evoluir Discovery e Executor. Isto é instrumento
 de coleta/aprendizado — não promete edge.
 
@@ -173,6 +173,30 @@ monitorado, fill só 0,56% abaixo do anterior; venda com preço implícito
   degradação explícita, sem repetir a cada poll. Vale manual, scanner
   automático e opportunity-feed. Inverter a série USD do outro token
   (1/close) não é normalização: fabrica preço e inverte a tendência.
+
+## Seleção de pool anti-wash (quote exótico)
+
+Correção pós-EIM1 live (2026-12-20: pool quote OPENAI com liq/vol wash
+~US$28k venceu o pool SOL real de US$2,25k no score de atividade e o
+gatilho de recuo disparou sobre preço de fachada):
+
+- Pool monitorado (manual + Discovery automático) é escolhido pelo
+  **score de confiança**: atividade (vol/txns/liq em log) sobre valores
+  **efetivos** — quote major (SOL/USDC/USDT/WETH/WBTC, por mint) vale
+  integral; quote exótico tem liq/vol descontados 90% (txns 75%) e
+  penalidade. Wash não vence pool real só por volume fabricado.
+- Penalidades adicionais: volume m5 maior que a liquidez (wash) e
+  preço desviando >25% da mediana dos candidatos/majors. Pisos mínimos
+  do Discovery valem sobre valores efetivos.
+- Candidatos no dossiê/journal trazem `scoreBreakdown` decomposto
+  (efetivos, componentes, bônus, penalidades, alertas). Pool escolhido
+  quote exótico ou com liquidez < US$1k gera `alerta_selecao_pool` +
+  campo no slot/UI — **alerta/registro, nunca bloqueio** da ordem
+  manual. Só pool exótico disponível continua elegível com alerta.
+- `pool_change` registra motivo, scores, alertas e impacto nos
+  gatilhos: antes da 1ª compra o topo/recuo é recalculado do pool
+  novo; em posição, a referência da última compra é mantida e o topo
+  antigo é marcado contaminado.
 
 Correção pós-primeiro live real (FROGBOY 2026-12-20: recebido on-chain
 5.759.299.099 raw vs quote 5.701.826.572, +1,008%; a feature vendeu o
